@@ -15,7 +15,10 @@ concurrency:
 jobs:
   head:
     name: Select the same-repository Release Please PR head
-    if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == format('release-please--branches--{0}', github.base_ref) }}
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.head_ref == format('release-please--branches--{0}', github.base_ref) ||
+       startsWith(github.head_ref, format('release-please--branches--{0}--components--', github.base_ref)))
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.head.outputs.sha }}
