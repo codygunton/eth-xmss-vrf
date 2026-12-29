@@ -1,0 +1,33 @@
+name: Build release crates.io package
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref or pinned commit to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify crates.io package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test (no_std)
+        run: cargo test --no-default-features
+
+      - name: Test (std + cli)
+        run: cargo test --release
+
+      - name: Verify package (dry-run)
+        run: cargo publish --dry-run --locked

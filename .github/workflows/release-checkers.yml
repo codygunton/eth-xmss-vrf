@@ -1,0 +1,88 @@
+name: Build release ELF checkers
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref or pinned commit containing the checker sources
+        required: true
+        type: string
+      dry_run:
+        description: Keep the build on a GitHub-hosted runner
+        default: true
+        type: boolean
+      full_check:
+        description: Also run the full formal proof, comparator, KAT and fidelity suite
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build x86-64 and AArch64 ELF checkers (Lean 4)
+    # Only a validated, pinned release tag may use the project's self-hosted runner.
+    runs-on: ${{ inputs.full_check && !inputs.dry_run && github.repository == 'ethereum/eth-xmss-vrf' && startsWith(github.ref, 'refs/tags/v') && github.sha == inputs.ref && fromJSON('["self-hosted-ghr", "size-gigachungus-x64"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up clang
+        run: command -v clang >/dev/null || (sudo -n apt-get update && sudo -n apt-get install -y --no-install-recommends clang)
+
+      - name: Set up bubblewrap for the comparator sandbox
+        if: inputs.full_check
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null; then
+            sudo -n apt-get update
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap
+          fi
+          if ! bwrap --ro-bind / / --unshare-all --die-with-parent --new-session -- true 2>/dev/null; then
+            bwrap_bin=$(readlink -f "$(command -v bwrap)")
+            printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap %s flags=(unconfined) {\n  userns,\n}\n' "$bwrap_bin" \
+              | sudo -n tee /etc/apparmor.d/bwrap >/dev/null
+            sudo -n apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
+          bwrap --ro-bind / / --unshare-all --die-with-parent --new-session -- true
+
+      - name: Install elan
+        run: |
+          curl -sSfL --retry 3 --retry-delay 2 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Run the full formal suite and build the linked ELF checkers
+        if: inputs.full_check
+        run: ./formal/scripts/check.sh --clean-cache
+
+      - name: Build only the linked ELF checkers
+        if: ${{ !inputs.full_check }}
+        working-directory: formal
+        run: |
+          set -euo pipefail
+          lake exe cache get
+          lake build check-linked-elf-xmss-x64 check-linked-elf-xmss-arm \
+            check-linked-elf-vrf-x64 check-linked-elf-vrf-arm
+
+      - name: Stage all four checker executables
+        run: |
+          set -euo pipefail
+          mkdir elf-checkers
+          for scheme in xmss vrf; do
+            for arch in x64 arm; do
+              checker="formal/.lake/build/bin/check-linked-elf-$scheme-$arch"
+              test -s "$checker" && test -x "$checker" || exit 1
+              cp "$checker" elf-checkers/
+            done
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-elf-checkers
+          path: elf-checkers/
+          if-no-files-found: error
+          retention-days: 2

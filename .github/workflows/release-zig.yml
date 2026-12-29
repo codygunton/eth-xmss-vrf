@@ -7,6 +7,18 @@ on:
         description: Git tag to package and attach to the GitHub Release
         required: true
         type: string
+      dry_run:
+        description: Build and test without publishing, attaching, or deploying
+        default: true
+        type: boolean
+      shared_checkers:
+        description: Use the linked-ELF checkers already built by the caller
+        default: false
+        type: boolean
+      shared_native:
+        description: Use the native static archives already built by the caller
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       ref:
@@ -24,86 +36,18 @@ permissions:
   contents: read
 
 jobs:
-  native:
-    uses: ./.github/workflows/build-native-static.yml
+  build:
+    uses: ./.github/workflows/release-zig-build.yml
     with:
       ref: ${{ inputs.ref || github.ref }}
-      artifact_prefix: zig-native
-
-  package:
-    name: Assemble and smoke-test Zig package (Linux)
-    needs: native
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: native
-          pattern: zig-native-*
-          merge-multiple: true
-
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.16.0
-
-      - name: Assemble tarball
-        env:
-          TARGET_TAG: ${{ inputs.ref || github.ref_name }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-        run: |
-          set -euo pipefail
-          version=$(sed -n 's/^    \.version = "\([^"]*\)",.*$/\1/p' bindings/zig/build.zig.zon)
-          test -n "$version"
-          if [ "$DRY_RUN" != "true" ] && [ "$TARGET_TAG" != "v${version}" ]; then
-            echo "ERROR: release tag '$TARGET_TAG' does not match build.zig.zon version 'v${version}'" >&2
-            exit 1
-          fi
-          sh bindings/zig/scripts/package.sh "$version" native "dist/eth-xmss-vrf-zig-${version}.tar.gz" | tee package.log
-          for target in x86_64-linux-gnu aarch64-linux-gnu universal-macos x86_64-windows-gnu; do
-            grep -qx "bundled $target" package.log
-          done
-
-      - name: Smoke-test Zig consumer (Linux x86_64)
-        run: sh bindings/zig/scripts/consumer-smoke.sh dist/eth-xmss-vrf-zig-*.tar.gz
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zig-package
-          path: dist/eth-xmss-vrf-zig-*.tar.gz
-          if-no-files-found: error
-          retention-days: 1
-
-  smoke-windows:
-    name: Smoke-test Zig package (Windows)
-    needs: package
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: zig-package
-          path: dist
-
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.16.0
-
-      - name: Smoke-test Zig consumer (Windows x86_64)
-        run: sh bindings/zig/scripts/consumer-smoke.sh dist/eth-xmss-vrf-zig-*.tar.gz
+      dry_run: ${{ inputs.dry_run }}
+      shared_checkers: ${{ inputs.shared_checkers }}
+      shared_native: ${{ inputs.shared_native }}
 
   attach:
     name: Attach Zig package to GitHub Release
-    needs: [package, smoke-windows]
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    needs: build
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -119,4 +63,4 @@ jobs:
           TAG: ${{ inputs.ref || github.ref_name }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/eth-xmss-vrf-zig-*.tar.gz --clobber
+          gh release upload "${TAG#refs/tags/}" -R "$GITHUB_REPOSITORY" dist/eth-xmss-vrf-zig-*.tar.gz --clobber

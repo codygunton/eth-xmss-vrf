@@ -51,6 +51,24 @@ jobs:
         env:
           PR_BRANCH: ${{ needs.release-please.outputs.pr_branch }}
 
+  release-elf-checkers:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-checkers.yml
+    with:
+      ref: ${{ needs.release-please.outputs.tag_name }}
+
+  release-native-static:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-native-static.yml
+    with:
+      ref: ${{ needs.release-please.outputs.tag_name }}
+
   release-crates:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
@@ -59,6 +77,7 @@ jobs:
     uses: ./.github/workflows/release-crates.yml
     with:
       ref: ${{ needs.release-please.outputs.tag_name }}
+      dry_run: false
     secrets: inherit
 
   # PyPI Trusted Publishing rejects OIDC tokens minted from reusable workflows (`workflow_call`),
@@ -102,16 +121,19 @@ jobs:
           gh workflow run release-node.yml --ref "$TAG" -f ref="$TAG" -f dry_run=false
 
   release-zig:
-    needs: release-please
+    needs: [release-please, release-elf-checkers, release-native-static]
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
     permissions:
       contents: write
     uses: ./.github/workflows/release-zig.yml
     with:
       ref: ${{ needs.release-please.outputs.tag_name }}
+      dry_run: false
+      shared_checkers: true
+      shared_native: true
 
   release-go:
-    needs: release-please
+    needs: [release-please, release-elf-checkers, release-native-static]
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
     permissions:
       contents: write
@@ -120,9 +142,12 @@ jobs:
     uses: ./.github/workflows/release-go.yml
     with:
       ref: ${{ needs.release-please.outputs.tag_name }}
+      dry_run: false
+      shared_checkers: true
+      shared_native: true
 
   release-java:
-    needs: release-please
+    needs: [release-please, release-elf-checkers]
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
     permissions:
       contents: write
@@ -131,15 +156,20 @@ jobs:
     uses: ./.github/workflows/release-java.yml
     with:
       ref: ${{ needs.release-please.outputs.tag_name }}
+      dry_run: false
+      shared_checkers: true
 
   release-nim:
-    needs: release-please
+    needs: [release-please, release-elf-checkers, release-native-static]
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
     permissions:
       contents: write
     uses: ./.github/workflows/release-nim.yml
     with:
       ref: ${{ needs.release-please.outputs.tag_name }}
+      dry_run: false
+      shared_checkers: true
+      shared_native: true
 
   deploy-pages:
     needs: [release-please, release-go, release-java]

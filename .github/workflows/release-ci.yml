@@ -1,0 +1,107 @@
+name: Release PR dry run
+
+on:
+  pull_request:
+    branches: [master, main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  head:
+    name: Select the same-repository Release Please PR head
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == format('release-please--branches--{0}', github.base_ref) }}
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+    steps:
+      - id: head
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+  checkers:
+    needs: head
+    uses: ./.github/workflows/release-checkers.yml
+    with:
+      ref: ${{ needs.head.outputs.sha }}
+      dry_run: true
+      full_check: true
+
+  native-static:
+    needs: head
+    uses: ./.github/workflows/build-native-static.yml
+    with:
+      ref: ${{ needs.head.outputs.sha }}
+
+  crates:
+    needs: head
+    uses: ./.github/workflows/release-crates-build.yml
+    with:
+      ref: ${{ needs.head.outputs.sha }}
+
+  go:
+    needs: [head, checkers, native-static]
+    uses: ./.github/workflows/release-go-build.yml
+    with:
+      ref: ${{ needs.head.outputs.sha }}
+      dry_run: true
+      shared_checkers: true
+      shared_native: true
+
+  java:
+    needs: [head, checkers]
+    uses: ./.github/workflows/release-java-build.yml
+    with:
+      ref: ${{ needs.head.outputs.sha }}
+      dry_run: true
+      shared_checkers: true
+
+  nim:
+    needs: [head, checkers, native-static]
+    uses: ./.github/workflows/release-nim-build.yml
+    with:
+      ref: ${{ needs.head.outputs.sha }}
+      dry_run: true
+      shared_checkers: true
+      shared_native: true
+
+  node:
+    needs: [head, checkers]
+    uses: ./.github/workflows/release-node-build.yml
+    with:
+      ref: ${{ needs.head.outputs.sha }}
+      shared_checkers: true
+
+  python:
+    needs: [head, checkers]
+    uses: ./.github/workflows/release-python-build.yml
+    with:
+      ref: ${{ needs.head.outputs.sha }}
+      dry_run: true
+      shared_checkers: true
+
+  zig:
+    needs: [head, checkers, native-static]
+    uses: ./.github/workflows/release-zig-build.yml
+    with:
+      ref: ${{ needs.head.outputs.sha }}
+      dry_run: true
+      shared_checkers: true
+      shared_native: true
+
+  release-ci:
+    name: Release CI
+    needs: [head, checkers, native-static, crates, go, java, nim, node, python, zig]
+    if: ${{ always() && needs.head.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all release builds, smoke tests, and verification to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -er 'to_entries | all(.value.result == "success")' <<< "$RESULTS"

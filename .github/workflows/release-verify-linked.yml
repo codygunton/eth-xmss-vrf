@@ -1,0 +1,119 @@
+name: Verify linked release artifacts
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref or pinned commit containing the linked-ELF driver
+        required: true
+        type: string
+      package:
+        description: Release package to check (go, java, nim, node, or zig)
+        required: true
+        type: string
+      shared_checkers:
+        description: Use the linked-ELF checkers already built by the caller
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  checkers:
+    if: ${{ !inputs.shared_checkers }}
+    uses: ./.github/workflows/release-checkers.yml
+    with:
+      ref: ${{ inputs.ref }}
+
+  verify:
+    name: Check ${{ inputs.package }} release ELFs (x86-64 and AArch64)
+    needs: checkers
+    if: ${{ !cancelled() && (needs.checkers.result == 'success' || (inputs.shared_checkers && needs.checkers.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    env:
+      ETH_XMSS_VRF_CHECKER_DIR: ${{ github.workspace }}/elf-checkers
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-elf-checkers
+          path: elf-checkers
+
+      - name: Make downloaded ELF checkers executable
+        run: chmod +x elf-checkers/check-linked-elf-*
+
+      - name: Download the assembled Java distribution
+        if: inputs.package == 'java'
+        uses: actions/download-artifact@v4
+        with:
+          name: java-dist
+          path: release-artifacts
+
+      - name: Check the native libraries in the final JAR
+        if: inputs.package == 'java'
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          jars=(eth-xmss-vrf-*.jar)
+          test "${#jars[@]}" -eq 1
+          test -s "${jars[0]}"
+          jar=${jars[0]}
+          version=${jar#eth-xmss-vrf-}
+          version=${version%.jar}
+          # The Maven distribution must serve the exact same JAR we smoke-tested.
+          tar -xOzf "java-maven-v${version}.tar.gz" "org/ethereum/eth-xmss-vrf/${version}/${jar}" > maven.jar
+          cmp "$jar" maven.jar
+          for arch in x86_64 aarch64; do
+            entry="org/ethereum/ethxmssvrf/native/linux-$arch/libeth_xmss_vrf_native.so"
+            test "$(unzip -Z1 "$jar" | grep -Fxc "$entry")" -eq 1
+            unzip -p "$jar" "$entry" > "java-$arch.so"
+            bash ../formal/scripts/check-linked-artifacts.sh "$arch" "java-$arch.so"
+          done
+
+      - name: Download the packed Node.js tarballs
+        if: inputs.package == 'node'
+        uses: actions/download-artifact@v4
+        with:
+          name: node-packages
+          path: release-artifacts
+
+      - name: Check the native addons in the final npm tarballs
+        if: inputs.package == 'node'
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          for arch in x86_64 aarch64; do
+            case "$arch" in
+              x86_64) platform=linux-x64-gnu ;;
+              aarch64) platform=linux-arm64-gnu ;;
+            esac
+            tarballs=(kevaundray-eth-xmss-vrf-"$platform"-*.tgz)
+            test "${#tarballs[@]}" -eq 1
+            test -s "${tarballs[0]}"
+            entry="package/eth_xmss_vrf_node.$platform.node"
+            test "$(tar -tzf "${tarballs[0]}" | grep -Fxc "$entry")" -eq 1
+            tar -xOzf "${tarballs[0]}" "$entry" > "node-$arch.node"
+            bash ../formal/scripts/check-linked-artifacts.sh "$arch" "node-$arch.node"
+          done
+
+      - name: Download the exact Linux consumer executables from the smoke tests
+        if: inputs.package == 'go' || inputs.package == 'nim' || inputs.package == 'zig'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.package }}-consumer-linux-*
+          path: release-artifacts
+
+      - name: Check both Linux consumer executables
+        if: inputs.package != 'java' && inputs.package != 'node'
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          set -euo pipefail
+          for arch in x86_64 aarch64; do
+            bash formal/scripts/check-linked-artifacts.sh "$arch" "release-artifacts/$PACKAGE-consumer-linux-$arch/$PACKAGE-consumer"
+          done

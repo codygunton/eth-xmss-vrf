@@ -7,6 +7,14 @@ on:
         description: Git tag to package and publish to the static Maven repository
         required: true
         type: string
+      dry_run:
+        description: Build and test without publishing, attaching, or deploying
+        default: true
+        type: boolean
+      shared_checkers:
+        description: Use the linked-ELF checkers already built by the caller
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       ref:
@@ -24,246 +32,17 @@ permissions:
   contents: read
 
 jobs:
-  native-linux:
-    name: Build native shared library (${{ matrix.platform }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x86_64
-            runner: ubuntu-latest
-            rust_target: x86_64-unknown-linux-gnu
-            container: quay.io/pypa/manylinux_2_28_x86_64
-          - platform: linux-aarch64
-            runner: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-linux-gnu
-            container: quay.io/pypa/manylinux_2_28_aarch64
-    runs-on: ${{ matrix.runner }}
-    container:
-      image: ${{ matrix.container }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - name: Install clang and Rust toolchain (glibc 2.28 baseline)
-        run: |
-          set -euo pipefail
-          dnf install -y clang
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain stable --component llvm-tools
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Build eth-xmss-vrf-native shared library
-        run: |
-          set -euo pipefail
-          target="${{ matrix.rust_target }}"
-          mkdir -p "native/${{ matrix.platform }}"
-          (cd bindings && cargo rustc -p eth-xmss-vrf-native --release --locked --target "$target" --crate-type cdylib)
-          so="native/${{ matrix.platform }}/libeth_xmss_vrf_native.so"
-          cp "bindings/target/${target}/release/libeth_xmss_vrf_native.so" "$so"
-          newest=$(objdump -T "$so" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
-          if [ -n "$newest" ] && [ "$(printf '%s\n2.28\n' "$newest" | sort -V | tail -n 1)" != "2.28" ]; then
-            echo "ERROR: $so requires GLIBC_${newest}, above the 2.28 baseline" >&2
-            exit 1
-          fi
-          echo "newest glibc symbol version: GLIBC_${newest:-none}"
-          syms=$(nm "$so")
-          grep -q '__eth_xmss_proved_xmss_verify$' <<< "$syms"
-          grep -q '__eth_vrf_proved_vrf_verify$' <<< "$syms"
-          ls -lh "native/${{ matrix.platform }}"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: java-native-${{ matrix.platform }}
-          path: native/
-          if-no-files-found: error
-          retention-days: 1
-
-  native:
-    name: Build native shared library (${{ matrix.platform }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-universal
-            runner: macos-latest
-            rust_targets: x86_64-apple-darwin,aarch64-apple-darwin
-            lib_name: libeth_xmss_vrf_native.dylib
-          - platform: windows-x86_64
-            runner: windows-latest
-            rust_targets: x86_64-pc-windows-msvc
-            lib_name: eth_xmss_vrf_native.dll
-    runs-on: ${{ matrix.runner }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_targets }}
-
-      - name: Build eth-xmss-vrf-native shared library
-        run: |
-          set -euo pipefail
-          mkdir -p "native/${{ matrix.platform }}"
-          if [ "${{ matrix.platform }}" = "macos-universal" ]; then
-            (cd bindings && cargo rustc -p eth-xmss-vrf-native --release --locked --target x86_64-apple-darwin --crate-type cdylib)
-            (cd bindings && cargo rustc -p eth-xmss-vrf-native --release --locked --target aarch64-apple-darwin --crate-type cdylib)
-            lipo -create \
-              -output "native/macos-universal/${{ matrix.lib_name }}" \
-              "bindings/target/x86_64-apple-darwin/release/${{ matrix.lib_name }}" \
-              "bindings/target/aarch64-apple-darwin/release/${{ matrix.lib_name }}"
-            lipo "native/macos-universal/${{ matrix.lib_name }}" -verify_arch x86_64 arm64
-          else
-            target="${{ matrix.rust_targets }}"
-            (cd bindings && RUSTFLAGS="-C target-feature=+crt-static" cargo rustc -p eth-xmss-vrf-native --release --locked --target "$target" --crate-type cdylib)
-            cp "bindings/target/${target}/release/${{ matrix.lib_name }}" "native/${{ matrix.platform }}/${{ matrix.lib_name }}"
-          fi
-          ls -lh "native/${{ matrix.platform }}"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: java-native-${{ matrix.platform }}
-          path: native/
-          if-no-files-found: error
-          retention-days: 1
-
-  package:
-    name: Assemble fat JAR and Maven repository files
-    needs: [native-linux, native]
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.pack.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: native
-          pattern: java-native-*
-          merge-multiple: true
-
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "25"
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 9.1.0
-
-      - name: Build fat JAR and Maven artifacts
-        id: pack
-        env:
-          TARGET_TAG: ${{ inputs.ref || github.ref_name }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-        run: |
-          set -euo pipefail
-          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
-          test -n "$version"
-          if [ "$DRY_RUN" != "true" ] && [ "$TARGET_TAG" != "v${version}" ]; then
-            echo "ERROR: release tag '$TARGET_TAG' does not match Cargo.toml version 'v${version}'" >&2
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          gradle -p bindings/java publishMavenJavaPublicationToLocalRepoRepository \
-            -Pversion="$version" \
-            -PethXmssVrfNativeDir="$PWD/native"
-          jar_path="bindings/java/build/maven-repo/org/ethereum/eth-xmss-vrf/${version}/eth-xmss-vrf-${version}.jar"
-          jar tf "$jar_path" | grep -Fx "org/ethereum/ethxmssvrf/native/linux-x86_64/libeth_xmss_vrf_native.so"
-          jar tf "$jar_path" | grep -Fx "org/ethereum/ethxmssvrf/native/linux-aarch64/libeth_xmss_vrf_native.so"
-          jar tf "$jar_path" | grep -Fx "org/ethereum/ethxmssvrf/native/macos-universal/libeth_xmss_vrf_native.dylib"
-          jar tf "$jar_path" | grep -Fx "org/ethereum/ethxmssvrf/native/windows-x86_64/eth_xmss_vrf_native.dll"
-          mkdir -p dist
-          cp "$jar_path" "dist/eth-xmss-vrf-${version}.jar"
-          tar -C bindings/java/build/maven-repo -czf "dist/java-maven-v${version}.tar.gz" \
-            "org/ethereum/eth-xmss-vrf/${version}"
-          ls -lh dist
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: java-dist
-          path: dist/
-          if-no-files-found: error
-          retention-days: 1
-
-  smoke-test:
-    name: Smoke-test bundled fat JAR (${{ matrix.runner }})
-    needs: package
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
-    runs-on: ${{ matrix.runner }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: java-dist
-          path: dist
-
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "25"
-
-      - name: Run standalone Java consumer (classpath + JPMS) without native path override
-        env:
-          VERSION: ${{ needs.package.outputs.version }}
-        run: |
-          set -euo pipefail
-          cat > Smoke.java <<'EOF'
-          import java.util.Arrays;
-          import org.ethereum.ethxmssvrf.*;
-
-          public final class Smoke {
-              public static void main(String[] args) {
-                  byte[] seed = new byte[EthXmssVrf.SEED_LENGTH];
-                  Arrays.fill(seed, (byte) 7);
-                  byte[] msg = new byte[EthXmssVrf.XMSS_MESSAGE_LENGTH];
-                  Arrays.fill(msg, (byte) 0x42);
-                  byte[] other = new byte[EthXmssVrf.XMSS_MESSAGE_LENGTH];
-                  Arrays.fill(other, (byte) 0x43);
-
-                  try (XmssSecretKey xmss = XmssSecretKey.fromSeed(seed, 2)) {
-                      byte[] pk = xmss.publicKey();
-                      byte[] sig = xmss.sign(msg, 0);
-                      if (!EthXmssVrf.xmssVerify(pk, msg, sig) || EthXmssVrf.xmssVerify(pk, other, sig)) {
-                          throw new AssertionError("XMSS verify failed");
-                      }
-                  }
-                  try (VrfSecretKey vrf = VrfSecretKey.fromSeed(seed, 10, 20)) {
-                      byte[] pk = vrf.publicKey();
-                      byte[] proof = vrf.prove(15);
-                      if (!EthXmssVrf.vrfVerify(pk, 15L, proof) || EthXmssVrf.vrfVerify(pk, 16L, proof)) {
-                          throw new AssertionError("VRF verify failed");
-                      }
-                  }
-                  System.out.println("Java fat JAR smoke test passed on "
-                      + System.getProperty("os.name") + " " + System.getProperty("os.arch"));
-              }
-          }
-          EOF
-          jar_file="dist/eth-xmss-vrf-${VERSION}.jar"
-          java --enable-native-access=ALL-UNNAMED -cp "$jar_file" Smoke.java
-          java --enable-native-access=org.ethereum.ethxmssvrf --module-path "$jar_file" --add-modules org.ethereum.ethxmssvrf Smoke.java
+  build:
+    uses: ./.github/workflows/release-java-build.yml
+    with:
+      ref: ${{ inputs.ref || github.ref }}
+      dry_run: ${{ inputs.dry_run }}
+      shared_checkers: ${{ inputs.shared_checkers }}
 
   attach:
     name: Attach Java JAR and Maven tarball to GitHub Release
-    needs: [package, smoke-test]
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    needs: build
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -277,10 +56,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.ref || github.ref_name }}
-          VERSION: ${{ needs.package.outputs.version }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" \
+          gh release upload "${TAG#refs/tags/}" -R "$GITHUB_REPOSITORY" \
             "dist/eth-xmss-vrf-${VERSION}.jar" \
             "dist/java-maven-v${VERSION}.tar.gz" \
             --clobber
