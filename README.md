@@ -12,11 +12,28 @@ Rust implementation and multi-language bindings for Ethereum's post-quantum vali
 
 The VRF is currently specified in this repository, since its just a merkle tree. However this will be moved in the future.
 
+## Stateful XMSS Signing
+
+> **Warning — caller-managed state:** **leanXMSS is a stateful signature scheme and this library does not track or persist used leaf indices.** Before signing, callers must durably and atomically reserve each `leaf_index` (including across crashes, restarts, backup restores, and concurrent signer instances). Signing two different messages with the same `(seed, leaf_index)` breaks security.
+
 ## Formal Verification
 
-We currently prove that the Linux `x86_64` and `aarch64` XMSS assembly verifiers in [`formal/verified_asm/`](formal/verified_asm/) are equivalent to the official leanXMSS specifications. We do not guarantee that the assembly will be unchanged when linked into a larger program.
+Lean 4 proofs in [`formal/`](formal/README.md) establish the following verification boundary:
 
-These XMSS assembly verifiers are used in the multi-language bindings.
+- **Proved in Lean 4**: the pinned Linux `x86_64` and `aarch64` **leanXMSS** (`xmss_verify`) and **leanVRF** (`vrf_verify`) verification assembly in [`formal/verified_asm/`](formal/verified_asm/) — covering functional equivalence to the specifications, memory confinement / write framing, error codes, and System V / AAPCS64 ABI preservation.
+- **Not proved in Lean 4**: Rust key generation, signing/proving, cache reconstruction, pure-Rust verifiers, and GPU (`wgpu`/WGSL) key generation (all covered by unit, KAT, and differential tests), as well as the trusted computing base (normative specs, Kraken operational semantics, Lean machine/ABI models, Lean ELF64 decoder/validator, and release/artifact tooling — see [`formal/README.md`](formal/README.md#trusted-computing-base-tcb)).
+
+How the verified assembly reaches published packages today:
+
+| Ecosystem / Package | Linux `x86_64` & `aarch64` Verifier | Distribution Artifact Verification |
+| --- | --- | --- |
+| Python (`eth-xmss-vrf`) | Verified `xmss_verify` & `vrf_verify` asm | Final Linux `x86_64`/`aarch64` wheel `.so` ELFs are formally verified in Lean 4 in CI and on release |
+| Node.js (`@kevaundray/eth-xmss-vrf`) & Java (`org.ethereum:eth-xmss-vrf`) | Verified `xmss_verify` & `vrf_verify` asm | Shared libraries embed the verified assembly; CI checks the pinned assembly and CI-built Linux shared libraries, while release workflows run symbol/packaging checks and functional smoke tests |
+| Go, Nim, Zig | Verified `xmss_verify` & `vrf_verify` asm | Link prebuilt static archives (`libeth_xmss_vrf_native.a`) containing the verified assembly objects; final executables are linked downstream by the user's toolchain |
+| Rust (`crates.io`, `eth-xmss-vrf`) | Pure Rust (`no_std`-compatible) | Pure Rust implementation (does not link the verified Linux assembly) |
+| Python GPU (`eth-xmss-vrf-gpu`) | None (GPU keygen only) | Key generation only; loads `(public_key, cache)` into `eth-xmss-vrf` |
+
+Non-Linux targets (macOS, Windows) in the multi-language bindings fall back to the pure Rust verifiers.
 
 ## Installation
 
@@ -32,7 +49,7 @@ Or in `Cargo.toml`:
 
 <!-- x-release-please-start-version -->
 ```toml
-eth-xmss-vrf = "0.3.0"
+eth-xmss-vrf = "0.4.1"
 ```
 <!-- x-release-please-end -->
 
@@ -42,6 +59,8 @@ eth-xmss-vrf = "0.3.0"
 pip install eth-xmss-vrf
 # or: uv add eth-xmss-vrf
 ```
+
+For GPU-accelerated leanXMSS and leanVRF key generation via WebGPU (`wgpu`), install the companion [`eth-xmss-vrf-gpu`](bindings/python-gpu/README.md) package (`pip install "eth-xmss-vrf[gpu]"`).
 
 ### Node.js
 
@@ -53,7 +72,7 @@ npm install @kevaundray/eth-xmss-vrf
 
 <!-- x-release-please-start-version -->
 ```sh
-go get ethereum.github.io/eth-xmss-vrf/go@v0.3.0
+go get ethereum.github.io/eth-xmss-vrf/go@v0.4.1
 ```
 <!-- x-release-please-end -->
 
@@ -65,7 +84,7 @@ repositories {
     maven("https://ethereum.github.io/eth-xmss-vrf/maven")
 }
 dependencies {
-    implementation("org.ethereum:eth-xmss-vrf:0.3.0")
+    implementation("org.ethereum:eth-xmss-vrf:0.4.1")
 }
 ```
 <!-- x-release-please-end -->
@@ -74,7 +93,7 @@ dependencies {
 
 <!-- x-release-please-start-version -->
 ```nim
-requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#v0.3.0"
+requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#v0.4.1"
 ```
 <!-- x-release-please-end -->
 
@@ -82,7 +101,7 @@ requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#v0.3.0"
 
 <!-- x-release-please-start-version -->
 ```sh
-VERSION=0.3.0
+VERSION=0.4.1
 zig fetch --save=eth_xmss_vrf "https://github.com/ethereum/eth-xmss-vrf/releases/download/v${VERSION}/eth-xmss-vrf-zig-${VERSION}.tar.gz"
 ```
 <!-- x-release-please-end -->
@@ -100,11 +119,12 @@ cargo check --no-default-features
 Generate XMSS or VRF keys and tree caches (`seed.bin`, `public_key.bin`, `cache.bin`) loadable from Rust or any binding via `from_cache_bytes`:
 
 ```sh
-cargo run --release -- xmss keygen --out ./xmss-key --b 20
-cargo run --release --features gpu -- xmss keygen --out ./xmss-key --b 32 --gpu
-cargo run --release -- vrf keygen --out ./vrf-key --first 0 --last 1048575
+cargo run --release --features cli -- xmss keygen --out ./xmss-key --b 20
+cargo run --release --features cli,gpu -- xmss keygen --out ./xmss-key --b 32 --gpu
+cargo run --release --features cli -- vrf keygen --out ./vrf-key --first 0 --last 1048575
+cargo run --release --features cli,gpu -- vrf keygen --out ./vrf-key --gpu
 # Pass `--threads <N>` to cap CPU worker threads (defaults to available parallelism):
-cargo run --release -- xmss keygen --out ./xmss-key --b 20 --threads 8
+cargo run --release --features cli -- xmss keygen --out ./xmss-key --b 20 --threads 8
 ```
 
 ## Benchmarks
@@ -113,7 +133,7 @@ To run the benchmarks:
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo bench --locked --bench eth_xmss_vrf  # CPU core crate (XMSS + VRF)
-cargo bench --locked --features gpu --bench gpu_keygen  # XMSS GPU keygen (Vulkan / Metal / DX12)
+cargo bench --locked --features gpu --bench gpu_keygen  # XMSS + VRF GPU keygen (Vulkan / Metal / DX12)
 (cd bindings && cargo bench --locked -p proved --bench verify)  # Pure Rust vs. proved Linux asm verify
 ```
 

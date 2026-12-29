@@ -1,7 +1,7 @@
 """Python bindings for Ethereum post-quantum leanXMSS signatures and leanVRF."""
 
 from collections.abc import Callable
-from typing import Protocol, Self, final
+from typing import Protocol, Self, SupportsIndex, final
 
 __all__ = [
     "__version__",
@@ -52,8 +52,8 @@ class XmssSecretKey:
         seed: bytes,
         log_lifetime: int,
         *,
-        threads: int | None = None,
-        on_progress: Callable[[int, int], None] | None = None,
+        threads: SupportsIndex | None = None,
+        on_progress: Callable[[int, int], object] | None = None,
         cancel: _CancelEvent | None = None,
     ) -> Self: ...
     @classmethod
@@ -80,8 +80,8 @@ class VrfSecretKey:
         first: int,
         last: int,
         *,
-        threads: int | None = None,
-        on_progress: Callable[[int, int], None] | None = None,
+        threads: SupportsIndex | None = None,
+        on_progress: Callable[[int, int], object] | None = None,
         cancel: _CancelEvent | None = None,
     ) -> Self: ...
     @classmethod

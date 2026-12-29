@@ -27,7 +27,9 @@ jobs:
         run: cargo test --no-default-features
 
       - name: Test (std + cli)
-        run: cargo test --release
+        run: |
+          cargo check --release
+          cargo test --release --features cli
 
       - name: Verify package (dry-run)
         run: cargo publish --dry-run --locked

@@ -2,17 +2,19 @@
 
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
 
 use ::eth_xmss_vrf::{CancelToken, Error, KeygenOptions, SEED_LEN, Seed, vrf, xmss};
+use pyo3::PyTypeInfo;
 use pyo3::create_exception;
 use pyo3::exceptions::{
     PyAttributeError, PyException, PyOverflowError, PyTypeError, PyValueError,
 };
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyInt, PyType};
-use pyo3::{PyTypeInfo, wrap_pyfunction};
-use zeroize::Zeroize;
+use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyType};
+use pyo3::wrap_pyfunction;
+use zeroize::Zeroizing;
 
 create_exception!(
     eth_xmss_vrf,
@@ -27,15 +29,6 @@ create_exception!(
     EthXmssVrfError,
     "Key generation was cancelled."
 );
-
-/// Stack seed wiped automatically on drop (including early returns and unwinds).
-struct ZeroizingSeed(Seed);
-
-impl Drop for ZeroizingSeed {
-    fn drop(&mut self) {
-        Zeroize::zeroize(&mut self.0);
-    }
-}
 
 fn api_error(error: Error) -> PyErr {
     match error {
@@ -72,39 +65,41 @@ fn fixed<const N: usize>(bytes: &[u8], name: &str) -> PyResult<[u8; N]> {
     })
 }
 
-fn parse_threads(threads: Option<&Bound<'_, PyAny>>) -> PyResult<Option<NonZeroUsize>> {
-    let Some(obj) = threads else {
-        return Ok(None);
-    };
-    if obj.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(
-            "threads must be a positive integer or None, not bool",
-        ));
-    }
-    let idx = if obj.is_instance_of::<PyInt>() {
-        obj.clone()
-    } else {
-        let coerced = obj.py().import("operator")?.getattr("index")?.call1((obj,))?;
-        if coerced.is_instance_of::<PyBool>() {
+/// Positive CPU thread count (`>= 1`), rejecting `bool` even though `bool` subclasses `int`, and
+/// distinguishing negative values (`ValueError`) from `> usize::MAX` (`OverflowError`).
+struct ThreadCount(NonZeroUsize);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for ThreadCount {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let py = obj.py();
+        if obj.is_instance_of::<PyBool>() {
             return Err(PyTypeError::new_err(
                 "threads must be a positive integer or None, not bool",
             ));
         }
-        coerced
-    };
-    if let Ok(n) = idx.extract::<usize>() {
-        return NonZeroUsize::new(n)
-            .map(Some)
-            .ok_or_else(|| PyValueError::new_err("threads must be at least 1, got 0"));
-    }
-    // Use base `int.__lt__` so `int` subclasses overriding `__lt__` cannot hijack sign checks.
-    let is_negative = PyInt::type_object(idx.py())
-        .getattr("__lt__")?
-        .call1((&idx, 0))?
-        .is_truthy()?;
-    if is_negative {
-        Err(PyValueError::new_err("threads must be at least 1"))
-    } else {
+        let idx = if obj.is_instance_of::<PyInt>() {
+            obj.to_owned()
+        } else {
+            py.import(intern!(py, "operator"))?
+                .getattr(intern!(py, "index"))?
+                .call1((obj,))?
+        };
+        if let Ok(n) = idx.extract::<usize>() {
+            return NonZeroUsize::new(n)
+                .map(Self)
+                .ok_or_else(|| PyValueError::new_err("threads must be at least 1, got 0"));
+        }
+        // Negative `int`s (including huge negative values) -> ValueError; > usize::MAX -> OverflowError.
+        if idx.extract::<isize>().is_ok()
+            || PyInt::type_object(py)
+                .getattr(intern!(py, "__lt__"))?
+                .call1((&idx, 0))?
+                .is_truthy()?
+        {
+            return Err(PyValueError::new_err("threads must be at least 1"));
+        }
         Err(PyOverflowError::new_err(format!(
             "threads exceeds maximum supported value ({})",
             usize::MAX
@@ -112,112 +107,154 @@ fn parse_threads(threads: Option<&Bound<'_, PyAny>>) -> PyResult<Option<NonZeroU
     }
 }
 
-fn parse_on_progress(on_progress: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Py<PyAny>>> {
-    let Some(cb) = on_progress else {
-        return Ok(None);
-    };
-    if !cb.is_callable() {
+/// Validated synchronous callable passed to `on_progress(done, total)`.
+struct ProgressCallback(Py<PyAny>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for ProgressCallback {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if !obj.is_callable() {
+            return Err(PyTypeError::new_err("on_progress must be callable or None"));
+        }
+        let py = obj.py();
+        let inspect = py.import(intern!(py, "inspect"))?;
+        if inspect
+            .getattr(intern!(py, "iscoroutinefunction"))?
+            .call1((&obj,))?
+            .is_truthy()?
+            || inspect
+                .getattr(intern!(py, "isasyncgenfunction"))?
+                .call1((&obj,))?
+                .is_truthy()?
+        {
+            return Err(PyTypeError::new_err(
+                "on_progress must be a synchronous callable, not an async function",
+            ));
+        }
+        Ok(Self(obj.to_owned().unbind()))
+    }
+}
+
+fn invoke_progress(py: Python<'_>, cb: &Py<PyAny>, done: u64, total: u64) -> PyResult<()> {
+    let ret = cb.bind(py).call1((done, total))?;
+    if ret.is_none()
+        || ret.is_instance_of::<PyBool>()
+        || ret.is_instance_of::<PyInt>()
+        || ret.is_instance_of::<PyFloat>()
+    {
+        return Ok(());
+    }
+    let inspect = py.import(intern!(py, "inspect"))?;
+    if inspect
+        .getattr(intern!(py, "isawaitable"))?
+        .call1((&ret,))?
+        .is_truthy()?
+        || inspect
+            .getattr(intern!(py, "isasyncgen"))?
+            .call1((&ret,))?
+            .is_truthy()?
+    {
+        if let Err(err) = ret.call_method0(intern!(py, "close"))
+            && !err.is_instance_of::<PyException>(py)
+        {
+            return Err(err);
+        }
         return Err(PyTypeError::new_err(
-            "on_progress must be callable or None",
+            "on_progress must be a synchronous callable and must not return an awaitable",
         ));
     }
-    Ok(Some(cb.clone().unbind()))
+    Ok(())
 }
 
-fn parse_cancel(cancel: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Py<PyAny>>> {
-    let Some(ev) = cancel else {
-        return Ok(None);
-    };
-    match ev.getattr(intern!(ev.py(), "is_set")) {
-        Ok(is_set) if is_set.is_callable() => Ok(Some(ev.clone().unbind())),
-        Ok(_) => Err(PyTypeError::new_err(
-            "cancel must expose a callable is_set() method or be None",
-        )),
-        Err(err) if err.is_instance_of::<PyAttributeError>(ev.py()) => Err(PyTypeError::new_err(
-            "cancel must expose a callable is_set() method or be None",
-        )),
-        Err(err) => Err(err),
+/// Validated cancellation object exposing a callable `.is_set()` method (e.g. `threading.Event`).
+struct CancelHandle(Py<PyAny>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for CancelHandle {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let bad_type = || {
+            PyTypeError::new_err("cancel must expose a callable is_set() method or be None")
+        };
+        match obj.getattr(intern!(obj.py(), "is_set")) {
+            Ok(is_set) if is_set.is_callable() => Ok(Self(obj.to_owned().unbind())),
+            Ok(_) => Err(bad_type()),
+            Err(err) if err.is_instance_of::<PyAttributeError>(obj.py()) => Err(bad_type()),
+            Err(err) => Err(err),
+        }
     }
 }
 
-fn is_cancel_set(py: Python<'_>, cancel: Option<&Py<PyAny>>) -> PyResult<bool> {
-    let Some(ev) = cancel else {
-        return Ok(false);
-    };
-    ev.bind(py).call_method0(intern!(py, "is_set"))?.is_truthy()
+fn check_interrupted(py: Python<'_>, cancel: Option<&CancelHandle>) -> PyResult<()> {
+    py.check_signals()?;
+    if let Some(CancelHandle(ev)) = cancel
+        && ev
+            .bind(py)
+            .call_method0(intern!(py, "is_set"))?
+            .is_truthy()?
+    {
+        return Err(KeygenCancelledError::new_err("key generation was cancelled"));
+    }
+    Ok(())
 }
 
 /// Runs key generation without holding the GIL, periodically re-attaching on the calling thread
-/// to check Python signals (`SIGINT`), poll `cancel.is_set()`, and invoke `on_progress(done, total)`.
+/// via [`KeygenOptions::with_cancel_check`] to check Python signals (`SIGINT`) and
+/// `cancel.is_set()`, and invoking `on_progress(done, total)` only when the caller provided one.
 ///
-/// On the first `PyErr` or cancellation, the internal [`CancelToken`] is flipped and all Rust
-/// worker threads are joined while detached from the GIL before returning the preserved error.
+/// On the first `PyErr` or cancellation, all Rust worker threads are signalled to stop and joined
+/// while detached from the GIL before returning the preserved error.
 fn run_keygen<T, F>(
     py: Python<'_>,
-    threads: Option<NonZeroUsize>,
-    on_progress: Option<Py<PyAny>>,
-    cancel: Option<Py<PyAny>>,
+    threads: Option<ThreadCount>,
+    on_progress: Option<ProgressCallback>,
+    cancel: Option<CancelHandle>,
     work: F,
 ) -> PyResult<T>
 where
     T: Send,
     F: FnOnce(KeygenOptions<'_>) -> Result<T, Error> + Send,
 {
-    py.check_signals()?;
-    if is_cancel_set(py, cancel.as_ref())? {
-        return Err(KeygenCancelledError::new_err("key generation was cancelled"));
-    }
-
     let token = CancelToken::new();
-    let mut py_err: Option<PyErr> = None;
+    // Keep Python handles and captured `PyErr` outside `native(...)` so they always drop
+    // synchronously while holding the GIL (including on panic unwinds).
+    let py_err: Mutex<Option<PyErr>> = Mutex::new(None);
+    let cancel_ref = cancel.as_ref();
+    let on_progress_ref = on_progress.as_ref();
+    let py_err_ref = &py_err;
 
     let result = native(py, || {
         let mut options = KeygenOptions::new().with_cancel(token.clone());
-        if let Some(threads) = threads {
+        if let Some(ThreadCount(threads)) = threads {
             options = options.with_threads(threads);
         }
-        let token_cb = token.clone();
-        let on_progress_ref = on_progress.as_ref();
-        let cancel_ref = cancel.as_ref();
-        let py_err_ref = &mut py_err;
-        options = options.with_progress(move |done, total| {
-            if py_err_ref.is_some() {
-                return;
+        options = options.with_cancel_check(move || {
+            if py_err_ref.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                return true;
             }
-            let cancelled = Python::attach(|py| {
-                let tick = (|| -> PyResult<()> {
-                    py.check_signals()?;
-                    if is_cancel_set(py, cancel_ref)? {
-                        return Err(KeygenCancelledError::new_err(
-                            "key generation was cancelled",
-                        ));
-                    }
-                    if let Some(cb) = on_progress_ref {
-                        cb.bind(py).call1((done, total))?;
-                        py.check_signals()?;
-                        if is_cancel_set(py, cancel_ref)? {
-                            return Err(KeygenCancelledError::new_err(
-                                "key generation was cancelled",
-                            ));
-                        }
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = tick {
-                    *py_err_ref = Some(err);
-                    true
-                } else {
-                    false
+            if let Err(err) = Python::attach(|py| check_interrupted(py, cancel_ref)) {
+                *py_err_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                return true;
+            }
+            false
+        });
+        if let Some(ProgressCallback(cb)) = on_progress_ref {
+            let token_cb = token.clone();
+            options = options.with_progress(move |done, total| {
+                if py_err_ref.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    return;
+                }
+                if let Err(err) = Python::attach(|py| invoke_progress(py, cb, done, total)) {
+                    *py_err_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                    token_cb.cancel();
                 }
             });
-            if cancelled {
-                token_cb.cancel();
-            }
-        });
+        }
         work(options)
     });
 
-    if let Some(err) = py_err {
+    if let Some(err) = py_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
     }
     result?.map_err(api_error)
@@ -253,20 +290,17 @@ impl PyXmssSecretKey {
         py: Python<'_>,
         seed: &[u8],
         log_lifetime: u32,
-        threads: Option<&Bound<'_, PyAny>>,
-        on_progress: Option<&Bound<'_, PyAny>>,
-        cancel: Option<&Bound<'_, PyAny>>,
+        threads: Option<ThreadCount>,
+        on_progress: Option<ProgressCallback>,
+        cancel: Option<CancelHandle>,
     ) -> PyResult<Self> {
-        let threads = parse_threads(threads)?;
-        let on_progress = parse_on_progress(on_progress)?;
-        let cancel = parse_cancel(cancel)?;
-        let seed = ZeroizingSeed(fixed(seed, "seed")?);
+        let seed: Zeroizing<Seed> = Zeroizing::new(fixed(seed, "seed")?);
         if log_lifetime > xmss::LOG_LIFETIME as u32 {
             return Err(api_error(Error::InvalidLogLifetime { log_lifetime }));
         }
         Ok(Self {
             inner: run_keygen(py, threads, on_progress, cancel, |options| {
-                xmss::SecretKey::from_seed_with_options(&seed.0, log_lifetime, options)
+                xmss::SecretKey::from_seed_with_options(&seed, log_lifetime, options)
             })?,
         })
     }
@@ -281,10 +315,10 @@ impl PyXmssSecretKey {
         cache: &[u8],
     ) -> PyResult<Self> {
         let public_key = xmss::PublicKey::from_bytes(public_key).map_err(api_error)?;
-        let seed = ZeroizingSeed(fixed(seed, "seed")?);
+        let seed: Zeroizing<Seed> = Zeroizing::new(fixed(seed, "seed")?);
         Ok(Self {
             inner: native(py, move || {
-                xmss::SecretKey::from_cache_bytes(&seed.0, &public_key, cache)
+                xmss::SecretKey::from_cache_bytes(&seed, &public_key, cache)
             })?
             .map_err(api_error)?,
         })
@@ -292,10 +326,8 @@ impl PyXmssSecretKey {
 
     /// Returns the 32-byte secret seed.
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        let mut seed = self.inner.to_bytes();
-        let bytes = PyBytes::new(py, &seed);
-        Zeroize::zeroize(&mut seed);
-        bytes
+        let seed = Zeroizing::new(self.inner.to_bytes());
+        PyBytes::new(py, &*seed)
     }
 
     /// Returns the key's tree cache (no secret material) for `from_cache_bytes`.
@@ -347,14 +379,12 @@ fn xmss_verify(
     message: &[u8],
     signature: &[u8],
 ) -> PyResult<bool> {
-    let public_key = xmss::PublicKey::from_bytes(public_key).map_err(api_error)?;
-    let message: xmss::Message = fixed(message, "message")?;
-    let signature = xmss::Signature::from_bytes(signature).map_err(api_error)?;
-    match native(py, move || proved::xmss::verify(&public_key, &message, &signature))? {
-        Ok(()) => Ok(true),
-        Err(Error::VerificationFailed { .. }) => Ok(false),
-        Err(error) => Err(api_error(error)),
-    }
+    let public_key = fixed::<{ xmss::PUBLIC_KEY_LEN }>(public_key, "public_key")?;
+    let message = fixed::<{ xmss::MESSAGE_LEN }>(message, "message")?;
+    let signature = fixed::<{ xmss::SIGNATURE_LEN }>(signature, "signature")?;
+    native(py, move || {
+        proved::xmss::verify_bytes(&public_key, &message, &signature)
+    })
 }
 
 /// A leanVRF secret key over a range of slots (the whole tree unless pruned).
@@ -388,20 +418,17 @@ impl PyVrfSecretKey {
         seed: &[u8],
         first: vrf::Slot,
         last: vrf::Slot,
-        threads: Option<&Bound<'_, PyAny>>,
-        on_progress: Option<&Bound<'_, PyAny>>,
-        cancel: Option<&Bound<'_, PyAny>>,
+        threads: Option<ThreadCount>,
+        on_progress: Option<ProgressCallback>,
+        cancel: Option<CancelHandle>,
     ) -> PyResult<Self> {
-        let threads = parse_threads(threads)?;
-        let on_progress = parse_on_progress(on_progress)?;
-        let cancel = parse_cancel(cancel)?;
-        let seed = ZeroizingSeed(fixed(seed, "seed")?);
+        let seed: Zeroizing<Seed> = Zeroizing::new(fixed(seed, "seed")?);
         if first > last {
             return Err(api_error(Error::InvalidVrfRange { first, last }));
         }
         Ok(Self {
             inner: run_keygen(py, threads, on_progress, cancel, |options| {
-                vrf::SecretKey::from_seed_with_options(&seed.0, first..=last, options)
+                vrf::SecretKey::from_seed_with_options(&seed, first..=last, options)
             })?,
         })
     }
@@ -416,10 +443,10 @@ impl PyVrfSecretKey {
         cache: &[u8],
     ) -> PyResult<Self> {
         let public_key = vrf::PublicKey::from_bytes(public_key).map_err(api_error)?;
-        let seed = ZeroizingSeed(fixed(seed, "seed")?);
+        let seed: Zeroizing<Seed> = Zeroizing::new(fixed(seed, "seed")?);
         Ok(Self {
             inner: native(py, move || {
-                vrf::SecretKey::from_cache_bytes(&seed.0, &public_key, cache)
+                vrf::SecretKey::from_cache_bytes(&seed, &public_key, cache)
             })?
             .map_err(api_error)?,
         })
@@ -427,10 +454,8 @@ impl PyVrfSecretKey {
 
     /// Returns the 32-byte secret seed.
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        let mut seed = self.inner.to_bytes();
-        let bytes = PyBytes::new(py, &seed);
-        Zeroize::zeroize(&mut seed);
-        bytes
+        let seed = Zeroizing::new(self.inner.to_bytes());
+        PyBytes::new(py, &*seed)
     }
 
     /// Returns the key's cache (no secret material) for `from_cache_bytes`.
@@ -471,13 +496,11 @@ impl PyVrfSecretKey {
 /// The 40-byte VRF output is `proof[:40]`. Raises `ValueError` if any input has the wrong length.
 #[pyfunction]
 fn vrf_verify(py: Python<'_>, public_key: &[u8], slot: u64, proof: &[u8]) -> PyResult<bool> {
-    let public_key = vrf::PublicKey::from_bytes(public_key).map_err(api_error)?;
-    let proof = vrf::Proof::from_bytes(proof).map_err(api_error)?;
-    match native(py, move || proved::vrf::verify(&public_key, slot, &proof))? {
-        Ok(_) => Ok(true),
-        Err(Error::VrfVerificationFailed { .. }) => Ok(false),
-        Err(error) => Err(api_error(error)),
-    }
+    let public_key = fixed::<{ vrf::PUBLIC_KEY_LEN }>(public_key, "public_key")?;
+    let proof = fixed::<{ vrf::PROOF_LEN }>(proof, "proof")?;
+    native(py, move || {
+        proved::vrf::verify_bytes(&public_key, slot, &proof)
+    })
 }
 
 fn pep440_version(version: &str) -> String {

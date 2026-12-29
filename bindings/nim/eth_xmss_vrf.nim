@@ -8,6 +8,7 @@
 {.push raises: [], gcsafe.}
 
 import
+  std/locks,
   results,
   ./eth_xmss_vrf/abi
 
@@ -31,42 +32,116 @@ type
   VrfOutput* = array[VrfOutputLen, byte]
   VrfProof* = array[VrfProofLen, byte]
 
-  XmssSecretKeyObj = object
-    handle: ptr ExvXmssSecretKey
-
-  XmssSecretKey* = ref XmssSecretKeyObj
-
-  VrfSecretKeyObj = object
-    handle: ptr ExvVrfSecretKey
-
-  VrfSecretKey* = ref VrfSecretKeyObj
-
 const
   statusOk = 0'i32
   statusError = 1'i32
   statusInvalid = 3'i32
 
-proc `=copy`(dest: var XmssSecretKeyObj, source: XmssSecretKeyObj) {.error.}
-proc `=destroy`(x: var XmssSecretKeyObj) =
-  if not x.handle.isNil:
-    exvXmssSecretKeyDestroy(x.handle)
-    x.handle = nil
+template defineSecretKeyHandle(
+    objName, refName, rawType, destroyProc, teardownProc, finalizeProc,
+    acquireProc, releaseProc, wrapProc: untyped,
+    label: static string,
+) {.dirty.} =
+  type
+    objName = object
+      lock: Lock
+      zeroBorrows: Cond
+      lockInit: bool
+      handle: ptr rawType
+      borrows: int
+      closed: bool
 
-proc `=copy`(dest: var VrfSecretKeyObj, source: VrfSecretKeyObj) {.error.}
-proc `=destroy`(x: var VrfSecretKeyObj) =
-  if not x.handle.isNil:
-    exvVrfSecretKeyDestroy(x.handle)
-    x.handle = nil
+    refName* = ref objName
 
-proc close*(key: XmssSecretKey) =
-  if not key.isNil and not key.handle.isNil:
-    exvXmssSecretKeyDestroy(key.handle)
-    key.handle = nil
+  proc teardownProc(x: var objName) =
+    if x.lockInit:
+      var toDestroy: ptr rawType = nil
+      acquire(x.lock)
+      x.closed = true
+      while x.borrows > 0:
+        wait(x.zeroBorrows, x.lock)
+      if not x.handle.isNil:
+        toDestroy = x.handle
+        x.handle = nil
+      release(x.lock)
+      if not toDestroy.isNil:
+        destroyProc(toDestroy)
+      deinitCond(x.zeroBorrows)
+      deinitLock(x.lock)
+      x.lockInit = false
 
-proc close*(key: VrfSecretKey) =
-  if not key.isNil and not key.handle.isNil:
-    exvVrfSecretKeyDestroy(key.handle)
-    key.handle = nil
+  proc `=copy`(dest: var objName, source: objName) {.error.}
+  proc `=destroy`(x: var objName) =
+    teardownProc(x)
+
+  when not defined(gcDestructors):
+    proc finalizeProc(key: refName) =
+      if not key.isNil:
+        teardownProc(key[])
+
+  proc close*(key: refName) =
+    if key.isNil or not key.lockInit:
+      return
+    var toDestroy: ptr rawType = nil
+    acquire(key.lock)
+    key.closed = true
+    if key.borrows == 0 and not key.handle.isNil:
+      toDestroy = key.handle
+      key.handle = nil
+    release(key.lock)
+    if not toDestroy.isNil:
+      destroyProc(toDestroy)
+
+  proc acquireProc(key: refName): Result[ptr rawType, string] =
+    if key.isNil or not key.lockInit:
+      return err(label & " secret key is closed")
+    acquire(key.lock)
+    if key.closed or key.handle.isNil:
+      release(key.lock)
+      return err(label & " secret key is closed")
+    inc(key.borrows)
+    let h = key.handle
+    release(key.lock)
+    ok(h)
+
+  proc releaseProc(key: refName) =
+    var toDestroy: ptr rawType = nil
+    acquire(key.lock)
+    dec(key.borrows)
+    if key.borrows == 0:
+      if key.closed and not key.handle.isNil:
+        toDestroy = key.handle
+        key.handle = nil
+      broadcast(key.zeroBorrows)
+    release(key.lock)
+    if not toDestroy.isNil:
+      destroyProc(toDestroy)
+
+  proc wrapProc(h: ptr rawType): Result[refName, string] =
+    if h.isNil:
+      return err("native operation returned a null " & label & " secret-key handle")
+    var key: refName
+    when defined(gcDestructors):
+      new(key)
+    else:
+      new(key, finalizeProc)
+    initLock(key.lock)
+    initCond(key.zeroBorrows)
+    key.lockInit = true
+    key.handle = h
+    ok(key)
+
+defineSecretKeyHandle(
+  XmssSecretKeyObj, XmssSecretKey, ExvXmssSecretKey,
+  exvXmssSecretKeyDestroy, teardownXmss, finalizeXmssKey,
+  acquireXmssHandle, releaseXmssHandle, wrapXmssKey, "XMSS",
+)
+
+defineSecretKeyHandle(
+  VrfSecretKeyObj, VrfSecretKey, ExvVrfSecretKey,
+  exvVrfSecretKeyDestroy, teardownVrf, finalizeVrfKey,
+  acquireVrfHandle, releaseVrfHandle, wrapVrfKey, "VRF",
+)
 
 proc freeBuffer(buf: ExvBuffer) =
   if not buf.data.isNil and buf.len != 0:
@@ -121,16 +196,6 @@ proc ptrOrNil(s: openArray[byte]): ptr byte =
 # leanXMSS
 # ---------------------------------------------------------------------------
 
-proc requireXmssHandle(key: XmssSecretKey): Result[ptr ExvXmssSecretKey, string] =
-  if key.isNil or key.handle.isNil:
-    return err("XMSS secret key is closed")
-  ok(key.handle)
-
-proc wrapXmssKey(h: ptr ExvXmssSecretKey): Result[XmssSecretKey, string] =
-  if h.isNil:
-    return err("native operation returned a null XMSS secret-key handle")
-  ok(XmssSecretKey(handle: h))
-
 proc fromSeed*(_: type XmssSecretKey, seed: Seed, logLifetime: uint32): Result[XmssSecretKey, string] =
   var h: ptr ExvXmssSecretKey
   ?checkStatus(exvXmssSecretKeyFromSeed(unsafeAddr seed[0], csize_t(seed.len), logLifetime, addr h))
@@ -148,31 +213,36 @@ proc fromCacheBytes*(
   wrapXmssKey(h)
 
 proc toBytes*(key: XmssSecretKey): Result[Seed, string] =
-  let handle = ?requireXmssHandle(key)
+  let handle = ?acquireXmssHandle(key)
+  defer: releaseXmssHandle(key)
   var buf: ExvBuffer
   ?checkStatus(exvXmssSecretKeyToBytes(handle, addr buf))
   takeArray[SeedLen](buf, "XMSS secret key")
 
 proc cacheToBytes*(key: XmssSecretKey): Result[seq[byte], string] =
-  let handle = ?requireXmssHandle(key)
+  let handle = ?acquireXmssHandle(key)
+  defer: releaseXmssHandle(key)
   var buf: ExvBuffer
   ?checkStatus(exvXmssSecretKeyCacheToBytes(handle, addr buf))
   takeBytes(buf)
 
 proc publicKey*(key: XmssSecretKey): Result[XmssPublicKey, string] =
-  let handle = ?requireXmssHandle(key)
+  let handle = ?acquireXmssHandle(key)
+  defer: releaseXmssHandle(key)
   var buf: ExvBuffer
   ?checkStatus(exvXmssSecretKeyPublicKey(handle, addr buf))
   takeArray[XmssPublicKeyLen](buf, "XMSS public key")
 
 proc leafIndices*(key: XmssSecretKey): Result[(uint32, uint32), string] =
-  let handle = ?requireXmssHandle(key)
+  let handle = ?acquireXmssHandle(key)
+  defer: releaseXmssHandle(key)
   var first, last: uint32
   ?checkStatus(exvXmssSecretKeyLeafIndices(handle, addr first, addr last))
   ok((first, last))
 
 proc sign*(key: XmssSecretKey, message: XmssMessage, leafIndex: uint32): Result[XmssSignature, string] =
-  let handle = ?requireXmssHandle(key)
+  let handle = ?acquireXmssHandle(key)
+  defer: releaseXmssHandle(key)
   var buf: ExvBuffer
   ?checkStatus(exvXmssSecretKeySign(
     handle, unsafeAddr message[0], csize_t(message.len), leafIndex, addr buf))
@@ -193,16 +263,6 @@ proc xmssVerify*(publicKey: XmssPublicKey, message: XmssMessage, signature: Xmss
 # leanVRF
 # ---------------------------------------------------------------------------
 
-proc requireVrfHandle(key: VrfSecretKey): Result[ptr ExvVrfSecretKey, string] =
-  if key.isNil or key.handle.isNil:
-    return err("VRF secret key is closed")
-  ok(key.handle)
-
-proc wrapVrfKey(h: ptr ExvVrfSecretKey): Result[VrfSecretKey, string] =
-  if h.isNil:
-    return err("native operation returned a null VRF secret-key handle")
-  ok(VrfSecretKey(handle: h))
-
 proc fromSeed*(_: type VrfSecretKey, seed: Seed, first, last: uint32): Result[VrfSecretKey, string] =
   var h: ptr ExvVrfSecretKey
   ?checkStatus(exvVrfSecretKeyFromSeed(
@@ -221,31 +281,36 @@ proc fromCacheBytes*(
   wrapVrfKey(h)
 
 proc toBytes*(key: VrfSecretKey): Result[Seed, string] =
-  let handle = ?requireVrfHandle(key)
+  let handle = ?acquireVrfHandle(key)
+  defer: releaseVrfHandle(key)
   var buf: ExvBuffer
   ?checkStatus(exvVrfSecretKeyToBytes(handle, addr buf))
   takeArray[SeedLen](buf, "VRF secret key")
 
 proc cacheToBytes*(key: VrfSecretKey): Result[seq[byte], string] =
-  let handle = ?requireVrfHandle(key)
+  let handle = ?acquireVrfHandle(key)
+  defer: releaseVrfHandle(key)
   var buf: ExvBuffer
   ?checkStatus(exvVrfSecretKeyCacheToBytes(handle, addr buf))
   takeBytes(buf)
 
 proc publicKey*(key: VrfSecretKey): Result[VrfPublicKey, string] =
-  let handle = ?requireVrfHandle(key)
+  let handle = ?acquireVrfHandle(key)
+  defer: releaseVrfHandle(key)
   var buf: ExvBuffer
   ?checkStatus(exvVrfSecretKeyPublicKey(handle, addr buf))
   takeArray[VrfPublicKeyLen](buf, "VRF public key")
 
 proc slots*(key: VrfSecretKey): Result[(uint32, uint32), string] =
-  let handle = ?requireVrfHandle(key)
+  let handle = ?acquireVrfHandle(key)
+  defer: releaseVrfHandle(key)
   var first, last: uint32
   ?checkStatus(exvVrfSecretKeySlots(handle, addr first, addr last))
   ok((first, last))
 
 proc prove*(key: VrfSecretKey, slot: uint32): Result[VrfProof, string] =
-  let handle = ?requireVrfHandle(key)
+  let handle = ?acquireVrfHandle(key)
+  defer: releaseVrfHandle(key)
   var buf: ExvBuffer
   ?checkStatus(exvVrfSecretKeyProve(handle, slot, addr buf))
   takeArray[VrfProofLen](buf, "VRF proof")

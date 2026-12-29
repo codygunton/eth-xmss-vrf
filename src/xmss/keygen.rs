@@ -20,7 +20,9 @@ use super::{
     PublicParam, SEED_LEN, SEED_TAG, Seed, V,
 };
 use crate::keccak::{OUT_LEN, hash_many, shake256, shake256_many, wipe};
-use crate::keygen::run_parallel_chunks;
+#[cfg(feature = "gpu")]
+use crate::keygen::BatchProgress;
+use crate::keygen::par_fill_vec;
 use crate::{Error, KeygenOptions};
 
 /// A stateful leanXMSS secret key holding the seed, `SK.prf`, public key, and cached upper tree
@@ -51,6 +53,23 @@ impl core::fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
+    fn from_tree(
+        key_seed: &Seed,
+        public_param: PublicParam,
+        sk_prf: Zeroizing<SkPrf>,
+        tree: Tree,
+    ) -> Self {
+        Self {
+            key_seed: *key_seed,
+            sk_prf: *sk_prf,
+            public_key: PublicKey {
+                public_param,
+                merkle_root: tree.root(),
+            },
+            tree,
+        }
+    }
+
     pub(super) fn from_cache(
         key_seed: &Seed,
         log_lifetime: u32,
@@ -62,15 +81,7 @@ impl SecretKey {
             return None;
         }
         let tree = Tree::load(&public_param, key_seed, log_lifetime, cached)?;
-        Some(Self {
-            key_seed: *key_seed,
-            sk_prf: *sk_prf,
-            public_key: PublicKey {
-                public_param,
-                merkle_root: tree.root(),
-            },
-            tree,
-        })
+        Some(Self::from_tree(key_seed, public_param, sk_prf, tree))
     }
 
     /// Derives a key over leaf indices `0..2^log_lifetime` (`log_lifetime <= 32`) deterministically
@@ -105,7 +116,7 @@ impl SecretKey {
     /// # Errors
     ///
     /// Fails with [`Error::InvalidLogLifetime`] when `log_lifetime > 32`, or [`Error::Cancelled`]
-    /// if cancelled via [`KeygenOptions::with_cancel`].
+    /// if cancelled via [`KeygenOptions::with_cancel`] or [`KeygenOptions::with_cancel_check`].
     pub fn from_seed_with_options(
         seed: &Seed,
         log_lifetime: u32,
@@ -114,20 +125,9 @@ impl SecretKey {
         let Some(leaves) = leaf_range(log_lifetime) else {
             return Err(Error::InvalidLogLifetime { log_lifetime });
         };
-        if options.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
         let (public_param, sk_prf) = key_values(seed, &leaves);
         let tree = Tree::build(&public_param, seed, log_lifetime, options)?;
-        Ok(Self {
-            key_seed: *seed,
-            sk_prf: *sk_prf,
-            public_key: PublicKey {
-                public_param,
-                merkle_root: tree.root(),
-            },
-            tree,
-        })
+        Ok(Self::from_tree(seed, public_param, sk_prf, tree))
     }
 
     /// Derives a key over leaf indices `0..2^log_lifetime` (`log_lifetime <= 32`) using the GPU for
@@ -146,24 +146,43 @@ impl SecretKey {
     /// execution fails.
     #[cfg(feature = "gpu")]
     pub fn from_seed_gpu(
-        gpu: &super::gpu::GpuKeygen,
+        gpu: &crate::GpuKeygen,
         seed: &Seed,
         log_lifetime: u32,
+    ) -> Result<Self, Error> {
+        Self::from_seed_gpu_with_options(gpu, seed, log_lifetime, KeygenOptions::new())
+    }
+
+    /// Derives a key over leaf indices `0..2^log_lifetime` (`log_lifetime <= 32`) on the GPU using
+    /// custom [`KeygenOptions`] (cooperative cancellation and/or calling-thread progress callback
+    /// checked between GPU batches; `with_threads` applies only if `log_lifetime < 10` falls back
+    /// to CPU).
+    ///
+    /// Pass `32` ([`LOG_LIFETIME`]) for the full `2^32`-leaf tree; smaller values build a pruned
+    /// key with a distinct public key. Never reuse one seed with two different values of
+    /// `log_lifetime`.
+    ///
+    /// The caller retains ownership of `seed` and is responsible for zeroizing it when no longer
+    /// needed.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::InvalidLogLifetime`] when `log_lifetime > 32`, [`Error::Cancelled`] if
+    /// cancelled via [`KeygenOptions::with_cancel`] or [`KeygenOptions::with_cancel_check`], or
+    /// [`Error::Gpu`] if GPU execution fails.
+    #[cfg(feature = "gpu")]
+    pub fn from_seed_gpu_with_options(
+        gpu: &crate::GpuKeygen,
+        seed: &Seed,
+        log_lifetime: u32,
+        options: KeygenOptions<'_>,
     ) -> Result<Self, Error> {
         let Some(leaves) = leaf_range(log_lifetime) else {
             return Err(Error::InvalidLogLifetime { log_lifetime });
         };
         let (public_param, sk_prf) = key_values(seed, &leaves);
-        let tree = Tree::build_gpu(gpu, &public_param, seed, log_lifetime)?;
-        Ok(Self {
-            key_seed: *seed,
-            sk_prf: *sk_prf,
-            public_key: PublicKey {
-                public_param,
-                merkle_root: tree.root(),
-            },
-            tree,
-        })
+        let tree = Tree::build_gpu(gpu, &public_param, seed, log_lifetime, options)?;
+        Ok(Self::from_tree(seed, public_param, sk_prf, tree))
     }
 
     /// Encodes the key as its 32-byte secret seed.
@@ -252,37 +271,35 @@ impl Tree {
         log_lifetime: u32,
         options: KeygenOptions<'_>,
     ) -> Result<Self, Error> {
-        let count = cached_nodes(log_lifetime);
-        let (threads, cancel, mut reporter) = options.into_parts(count as u64);
-        let mut cached = vec![[0u8; N]; count];
-        run_parallel_chunks(
-            &mut cached,
-            1,
-            threads,
-            cancel.as_ref(),
-            &mut reporter,
-            |chunk_idx, dst| {
-                let j = chunk_idx as u32;
-                dst[0] = subtree(pp, seed, log_lifetime, j << CACHED_LEVEL)[CACHED_LEVEL][0];
-            },
-        )?;
+        let (cached, mut progress) =
+            par_fill_vec(cached_nodes(log_lifetime), 1, [0u8; N], options, |chunk_idx, dst| {
+                dst[0] = subtree(pp, seed, log_lifetime, (chunk_idx as u32) << CACHED_LEVEL)
+                    [CACHED_LEVEL][0];
+            })?;
+        progress.check_cancelled()?;
         let tree = Self::from_cached_level(pp, seed, log_lifetime, cached);
-        reporter.finish_and_check(cancel.as_ref())?;
+        progress.finish()?;
         Ok(tree)
     }
 
     #[cfg(feature = "gpu")]
     fn build_gpu(
-        gpu: &super::gpu::GpuKeygen,
+        gpu: &crate::GpuKeygen,
         pp: &PublicParam,
         seed: &Seed,
         log_lifetime: u32,
+        options: KeygenOptions<'_>,
     ) -> Result<Self, crate::Error> {
         if (log_lifetime as usize) < CACHED_LEVEL {
-            return Self::build(pp, seed, log_lifetime, KeygenOptions::new());
+            return Self::build(pp, seed, log_lifetime, options);
         }
-        let cached = gpu.compute_cached_level(pp, seed, cached_nodes(log_lifetime))?;
-        Ok(Self::from_cached_level(pp, seed, log_lifetime, cached))
+        let count = cached_nodes(log_lifetime);
+        let mut progress = BatchProgress::new(count as u64, options)?;
+        let cached = gpu.compute_xmss_cached_level(pp, seed, count, &mut progress)?;
+        progress.check_cancelled()?;
+        let tree = Self::from_cached_level(pp, seed, log_lifetime, cached);
+        progress.into_final().finish()?;
+        Ok(tree)
     }
 
     fn from_cached_level(
@@ -561,5 +578,28 @@ mod tests {
             key_values(&seed, &(0..=LeafIndex::MAX)).0,
         ];
         assert!(params[0] != params[1] && params[0] != params[2] && params[1] != params[2]);
+    }
+
+    #[test]
+    fn cancel_before_upper_tree_folding_aborts_xmss_keygen() {
+        let seed = [8; SEED_LEN];
+        let mut checks = 0usize;
+        let mut saw_final = false;
+        let opts = KeygenOptions::new()
+            .with_threads(core::num::NonZeroUsize::new(1).unwrap())
+            .with_cancel_check(|| {
+                checks += 1;
+                // Call 1 is preflight; call 2 is the pre-folding check after the single chunk.
+                checks >= 2
+            })
+            .with_progress(|done, total| {
+                if done == total {
+                    saw_final = true;
+                }
+            });
+        let err = SecretKey::from_seed_with_options(&seed, 4, opts).unwrap_err();
+        assert_eq!(err, Error::Cancelled);
+        assert_eq!(checks, 2);
+        assert!(!saw_final);
     }
 }

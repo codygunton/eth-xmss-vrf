@@ -237,113 +237,44 @@ fn cli_keygen_threads_flag_and_validation() {
             .unwrap()
             .as_nanos()
     ));
-    let bin = env!("CARGO_BIN_EXE_eth-xmss-vrf");
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_eth-xmss-vrf")).args(args).output().unwrap();
     std::fs::create_dir_all(&dir).unwrap();
 
     let seed = [0x11u8; 32];
     let seed_file = dir.join("input_seed.bin");
     std::fs::write(&seed_file, seed).unwrap();
+    let seed_arg = seed_file.to_str().unwrap();
 
     // XMSS --threads 2 succeeds and matches library output.
     let xmss_dir = dir.join("xmss-t2");
-    let out = Command::new(bin)
-        .args([
-            "xmss",
-            "keygen",
-            "--out",
-            xmss_dir.to_str().unwrap(),
-            "--b",
-            "11",
-            "--seed-file",
-            seed_file.to_str().unwrap(),
-            "--threads",
-            "2",
-        ])
-        .output()
-        .expect("run eth-xmss-vrf xmss keygen --threads 2");
+    let out = run(&["xmss", "keygen", "--out", xmss_dir.to_str().unwrap(), "--b", "11", "--seed-file", seed_arg, "--threads", "2"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "xmss --threads 2 failed: {stderr}");
-    assert!(
-        stderr.contains("up to 2 threads"),
-        "expected thread budget log, got: {stderr}"
-    );
-    let pk =
-        PublicKey::from_bytes(&std::fs::read(xmss_dir.join("public_key.bin")).unwrap()).unwrap();
+    assert!(stderr.contains("up to 2 threads"), "unexpected stderr: {stderr}");
+    let pk = PublicKey::from_bytes(&std::fs::read(xmss_dir.join("public_key.bin")).unwrap()).unwrap();
     assert_eq!(pk, SecretKey::from_seed(&seed, 11).unwrap().public_key());
-
-    // XMSS --threads 0 is rejected.
-    let xmss_zero = Command::new(bin)
-        .args([
-            "xmss",
-            "keygen",
-            "--out",
-            dir.join("xmss-t0").to_str().unwrap(),
-            "--b",
-            "4",
-            "--threads",
-            "0",
-        ])
-        .output()
-        .expect("run eth-xmss-vrf xmss keygen --threads 0");
-    assert!(!xmss_zero.status.success());
-    let zero_err = String::from_utf8_lossy(&xmss_zero.stderr);
-    assert!(zero_err.contains("--threads"), "unexpected stderr: {zero_err}");
 
     // VRF --threads 2 on a multi-chunk range succeeds and matches library output.
     let vrf_dir = dir.join("vrf-t2");
-    let out = Command::new(bin)
-        .args([
-            "vrf",
-            "keygen",
-            "--out",
-            vrf_dir.to_str().unwrap(),
-            "--first",
-            "12345",
-            "--last",
-            "162344",
-            "--seed-file",
-            seed_file.to_str().unwrap(),
-            "--threads",
-            "2",
-        ])
-        .output()
-        .expect("run eth-xmss-vrf vrf keygen --threads 2");
+    let out = run(&["vrf", "keygen", "--out", vrf_dir.to_str().unwrap(), "--first", "12345", "--last", "162344", "--seed-file", seed_arg, "--threads", "2"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "vrf --threads 2 failed: {stderr}");
-    assert!(
-        stderr.contains("up to 2 threads"),
-        "expected thread budget log, got: {stderr}"
-    );
-    let vrf_pk = eth_xmss_vrf::vrf::PublicKey::from_bytes(
-        &std::fs::read(vrf_dir.join("public_key.bin")).unwrap(),
-    )
-    .unwrap();
+    assert!(stderr.contains("up to 2 threads"), "unexpected stderr: {stderr}");
+    let vrf_pk = eth_xmss_vrf::vrf::PublicKey::from_bytes(&std::fs::read(vrf_dir.join("public_key.bin")).unwrap()).unwrap();
     assert_eq!(
         vrf_pk,
-        eth_xmss_vrf::vrf::SecretKey::from_seed(&seed, 12_345..=162_344)
-            .unwrap()
-            .public_key()
+        eth_xmss_vrf::vrf::SecretKey::from_seed(&seed, 12_345..=162_344).unwrap().public_key()
     );
 
-    // VRF --threads 0 is rejected.
-    let vrf_zero = Command::new(bin)
-        .args([
-            "vrf",
-            "keygen",
-            "--out",
-            dir.join("vrf-t0").to_str().unwrap(),
-            "--first",
-            "100",
-            "--last",
-            "199",
-            "--threads",
-            "0",
-        ])
-        .output()
-        .expect("run eth-xmss-vrf vrf keygen --threads 0");
-    assert!(!vrf_zero.status.success());
-    let zero_err = String::from_utf8_lossy(&vrf_zero.stderr);
-    assert!(zero_err.contains("--threads"), "unexpected stderr: {zero_err}");
+    // --threads 0 is rejected for both XMSS and VRF.
+    for args in [
+        &["xmss", "keygen", "--out", dir.join("xmss-t0").to_str().unwrap(), "--b", "4", "--threads", "0"][..],
+        &["vrf", "keygen", "--out", dir.join("vrf-t0").to_str().unwrap(), "--first", "100", "--last", "199", "--threads", "0"],
+    ] {
+        let out = run(args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--threads"));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

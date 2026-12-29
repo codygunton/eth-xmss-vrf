@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import signal
 import subprocess
 import sys
 import threading
 import time
+import warnings
 
 import pytest
 
@@ -157,108 +159,119 @@ class _IndexLike:
         return self._value
 
 
-def test_xmss_from_seed_threads_parity_and_validation():
-    seed = b"\x2a" * exv.SEED_LEN
-    # b=4 (1 unit) exercises clamping threads > work units; b=13 (8 units) runs up to 8 threads.
-    for log_lifetime, probe_leaves in (
-        (4, (0, 15)),
-        (13, (0, 1024, 2048, 3072, 4096, 5120, 6144, 8191)),
-    ):
-        expected = exv.XmssSecretKey.from_seed(seed, log_lifetime)
+def _from_seed(scheme: str, params: tuple[int, ...], **kwargs: object) -> exv.XmssSecretKey | exv.VrfSecretKey:
+    if scheme == "xmss":
+        return exv.XmssSecretKey.from_seed(b"\x2a" * exv.SEED_LEN, params[0], **kwargs)  # type: ignore[arg-type]
+    return exv.VrfSecretKey.from_seed(VRF_SEED, params[0], params[1], **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("scheme", "cases", "small", "positional_args"),
+    [
+        (
+            "xmss",
+            [
+                ((4,), (0, 15)),
+                ((13,), (0, 1024, 2048, 3072, 4096, 5120, 6144, 8191)),
+            ],
+            (4,),
+            (b"\x2a" * exv.SEED_LEN, 4, 2),
+        ),
+        (
+            "vrf",
+            [
+                ((100, 199), (100, 150, 199)),
+                ((12_345, 500_000), (*range(12_345, 500_000, 65_536), 500_000)),
+            ],
+            (100, 199),
+            (VRF_SEED, 100, 199, 2),
+        ),
+    ],
+)
+def test_from_seed_threads_parity_and_validation(
+    scheme: str,
+    cases: list[tuple[tuple[int, ...], tuple[int, ...]]],
+    small: tuple[int, ...],
+    positional_args: tuple[object, ...],
+):
+    seed = b"\x2a" * exv.SEED_LEN if scheme == "xmss" else VRF_SEED
+    for idx, (params, probes) in enumerate(cases):
+        expected = _from_seed(scheme, params)
         expected_pk = expected.public_key
         expected_cache = expected.cache_to_bytes()
-        for leaf in probe_leaves:
-            assert exv.xmss_verify(expected_pk, MESSAGE, expected.sign(MESSAGE, leaf)) is True
-        reloaded = exv.XmssSecretKey.from_cache_bytes(seed, expected_pk, expected_cache)
-        assert reloaded.cache_to_bytes() == expected_cache
+        for probe in probes:
+            if isinstance(expected, exv.XmssSecretKey):
+                assert exv.xmss_verify(expected_pk, MESSAGE, expected.sign(MESSAGE, probe)) is True
+            else:
+                assert exv.vrf_verify(expected_pk, probe, expected.prove(probe)) is True
+        cls = exv.XmssSecretKey if scheme == "xmss" else exv.VrfSecretKey
+        assert cls.from_cache_bytes(seed, expected_pk, expected_cache).cache_to_bytes() == expected_cache
 
         thread_cases: tuple[object, ...] = (
-            (None, 1, 2, 8, _EvilInt(2), _IndexLike(2)) if log_lifetime == 4 else (None, 1, 2, 8)
+            (None, 1, 2, 8, _EvilInt(2), _IndexLike(2)) if idx == 0 else (None, 1, 2, 8)
         )
         for threads in thread_cases:
-            key = exv.XmssSecretKey.from_seed(seed, log_lifetime, threads=threads)  # type: ignore[arg-type]
+            key = _from_seed(scheme, params, threads=threads)
             assert key.public_key == expected_pk
             assert key.cache_to_bytes() == expected_cache
 
-    for bad in (0, -1, -(2**100), _EvilInt(0), _EvilInt(-1), _EvilInt(-(2**100)), _IndexLike(0), _IndexLike(-1)):
-        with pytest.raises(ValueError, match="threads must be at least 1"):
-            exv.XmssSecretKey.from_seed(seed, 4, threads=bad)  # type: ignore[arg-type]
-
-    for huge in (2**100, _EvilInt(2**100), _IndexLike(2**100)):
-        with pytest.raises(OverflowError):
-            exv.XmssSecretKey.from_seed(seed, 4, threads=huge)  # type: ignore[arg-type]
-
-    for bad_type in (True, False, "2", 1.5):
-        with pytest.raises(TypeError):
-            exv.XmssSecretKey.from_seed(seed, 4, threads=bad_type)  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError):
-        exv.XmssSecretKey.from_seed(seed, 4, 2)  # type: ignore[misc]
-
-
-def test_vrf_from_seed_threads_parity_and_validation():
-    # (100, 199) has 1 chunk (clamping); (12_345, 500_000) has 8 unaligned chunks (up to 8 threads).
-    for first, last, probe_slots in (
-        (100, 199, (100, 150, 199)),
-        (12_345, 500_000, (*range(12_345, 500_000, 65_536), 500_000)),
+    for bad in (
+        0,
+        -1,
+        -(2**100),
+        _EvilInt(0),
+        _EvilInt(-1),
+        _EvilInt(-(2**100)),
+        _IndexLike(0),
+        _IndexLike(-1),
     ):
-        expected = exv.VrfSecretKey.from_seed(VRF_SEED, first, last)
-        expected_pk = expected.public_key
-        expected_cache = expected.cache_to_bytes()
-        for slot in probe_slots:
-            assert exv.vrf_verify(expected_pk, slot, expected.prove(slot)) is True
-        reloaded = exv.VrfSecretKey.from_cache_bytes(VRF_SEED, expected_pk, expected_cache)
-        assert reloaded.cache_to_bytes() == expected_cache
-
-        thread_cases: tuple[object, ...] = (
-            (None, 1, 2, 8, _EvilInt(2), _IndexLike(2))
-            if (first, last) == (100, 199)
-            else (None, 1, 2, 8)
-        )
-        for threads in thread_cases:
-            key = exv.VrfSecretKey.from_seed(VRF_SEED, first, last, threads=threads)  # type: ignore[arg-type]
-            assert key.public_key == expected_pk
-            assert key.cache_to_bytes() == expected_cache
-
-    for bad in (0, -1, -(2**100), _EvilInt(0), _EvilInt(-1), _EvilInt(-(2**100)), _IndexLike(0), _IndexLike(-1)):
         with pytest.raises(ValueError, match="threads must be at least 1"):
-            exv.VrfSecretKey.from_seed(VRF_SEED, 100, 199, threads=bad)  # type: ignore[arg-type]
+            _from_seed(scheme, small, threads=bad)
 
     for huge in (2**100, _EvilInt(2**100), _IndexLike(2**100)):
         with pytest.raises(OverflowError):
-            exv.VrfSecretKey.from_seed(VRF_SEED, 100, 199, threads=huge)  # type: ignore[arg-type]
+            _from_seed(scheme, small, threads=huge)
 
     for bad_type in (True, False, "2", 1.5):
         with pytest.raises(TypeError):
-            exv.VrfSecretKey.from_seed(VRF_SEED, 100, 199, threads=bad_type)  # type: ignore[arg-type]
+            _from_seed(scheme, small, threads=bad_type)
 
+    cls = exv.XmssSecretKey if scheme == "xmss" else exv.VrfSecretKey
     with pytest.raises(TypeError):
-        exv.VrfSecretKey.from_seed(VRF_SEED, 100, 199, 2)  # type: ignore[misc]
+        cls.from_seed(*positional_args)  # type: ignore[arg-type]
 
 
-def test_from_seed_respects_single_thread():
-    # Sleeping >50 ms in on_progress guarantees each chunk fires sequentially on threads=1;
-    # on multi-CPU runners, dropping threads=1 lets background workers complete chunks during
-    # the sleep (on 1-CPU runners this still passes deterministically).
+def test_from_seed_progress_survives_slow_callback():
+    # Progress callbacks run on a dedicated coordinator loop on the calling thread while compute
+    # workers stay decoupled, so a slow callback still observes strictly monotonic progress
+    # ending at (total, total) and produces the exact same key.
+    caller_tid = threading.get_ident()
+
     xmss_events: list[tuple[int, int]] = []
 
     def on_xmss(done: int, total: int) -> None:
+        assert threading.get_ident() == caller_tid
         xmss_events.append((done, total))
         if done < total:
             time.sleep(0.06)
 
-    exv.XmssSecretKey.from_seed(b"\x07" * exv.SEED_LEN, 12, threads=1, on_progress=on_xmss)
-    assert xmss_events == [(1, 4), (2, 4), (3, 4), (4, 4)]
+    xmss_key = exv.XmssSecretKey.from_seed(
+        b"\x07" * exv.SEED_LEN, 12, threads=1, on_progress=on_xmss
+    )
+    assert xmss_key.public_key == exv.XmssSecretKey.from_seed(b"\x07" * exv.SEED_LEN, 12).public_key
+    _assert_monotonic_progress(xmss_events, 4)
 
     vrf_events: list[tuple[int, int]] = []
 
     def on_vrf(done: int, total: int) -> None:
+        assert threading.get_ident() == caller_tid
         vrf_events.append((done, total))
         if done < total:
             time.sleep(0.06)
 
-    exv.VrfSecretKey.from_seed(VRF_SEED, 0, 262_143, threads=1, on_progress=on_vrf)
-    assert vrf_events == [(128, 512), (256, 512), (384, 512), (512, 512)]
+    vrf_key = exv.VrfSecretKey.from_seed(VRF_SEED, 0, 262_143, threads=1, on_progress=on_vrf)
+    assert vrf_key.public_key == exv.VrfSecretKey.from_seed(VRF_SEED, 0, 262_143).public_key
+    _assert_monotonic_progress(vrf_events, 512)
 
 
 class _DuckCancel:
@@ -307,22 +320,33 @@ def _assert_monotonic_progress(events: list[tuple[int, int]], expected_total: in
     assert events[-1] == (expected_total, expected_total)
 
 
-def test_xmss_from_seed_progress_and_cancel_validation():
-    seed = b"\x3b" * exv.SEED_LEN
+@pytest.mark.parametrize(
+    ("scheme", "small", "medium", "totals", "invalid"),
+    [
+        ("xmss", (4,), (12,), (1, 4), (33,)),
+        ("vrf", (100, 199), (0, 524_287), (7, 512), (5, 4)),
+    ],
+)
+def test_from_seed_progress_and_cancel_validation(
+    scheme: str,
+    small: tuple[int, ...],
+    medium: tuple[int, ...],
+    totals: tuple[int, int],
+    invalid: tuple[int, ...],
+):
     caller_tid = threading.get_ident()
 
-    for log_lifetime, expected_total in ((4, 1), (12, 4)):
-        expected_pk = exv.XmssSecretKey.from_seed(seed, log_lifetime).public_key
+    for params, expected_total in zip((small, medium), totals, strict=True):
+        expected_pk = _from_seed(scheme, params).public_key
         for threads in (1, 2):
             events: list[tuple[int, int]] = []
 
-            def on_progress(done: int, total: int, _events=events) -> None:
+            def on_progress(done: int, total: int, _events=events) -> int:
                 assert threading.get_ident() == caller_tid
                 _events.append((done, total))
+                return done  # non-None return value (e.g. tqdm.update) is accepted
 
-            key = exv.XmssSecretKey.from_seed(
-                seed, log_lifetime, threads=threads, on_progress=on_progress
-            )
+            key = _from_seed(scheme, params, threads=threads, on_progress=on_progress)
             assert key.public_key == expected_pk
             _assert_monotonic_progress(events, expected_total)
 
@@ -336,14 +360,14 @@ def test_xmss_from_seed_progress_and_cancel_validation():
         called = True
 
     with pytest.raises(exv.KeygenCancelledError):
-        exv.XmssSecretKey.from_seed(seed, 12, on_progress=should_not_run, cancel=pre_cancel)
+        _from_seed(scheme, medium, on_progress=should_not_run, cancel=pre_cancel)
     assert not called
 
-    # Invalid log_lifetime still takes precedence over pre-set cancel.
+    # Scheme parameter errors still take precedence over pre-set cancel.
     with pytest.raises(ValueError):
-        exv.XmssSecretKey.from_seed(seed, 33, cancel=pre_cancel)
+        _from_seed(scheme, invalid, cancel=pre_cancel)
 
-    # Duck-typed cancel object and cancel triggered inside on_progress.
+    # Duck-typed cancel object triggered inside on_progress.
     duck = _DuckCancel()
     seen: list[tuple[int, int]] = []
 
@@ -352,106 +376,85 @@ def test_xmss_from_seed_progress_and_cancel_validation():
         duck.set()
 
     with pytest.raises(exv.KeygenCancelledError):
-        exv.XmssSecretKey.from_seed(seed, 12, threads=1, on_progress=cancel_on_first, cancel=duck)
-    assert seen == [(1, 4)]
+        _from_seed(scheme, medium, threads=1, on_progress=cancel_on_first, cancel=duck)
+    assert len(seen) == 1
+    assert 0 < seen[0][0] <= totals[1]
+    assert seen[0][1] == totals[1]
 
     # Callback exception propagates directly (both mid-flight and on final callback).
-    for log_lifetime, threads in ((4, 1), (12, 1), (12, 2)):
+    for params, threads in ((small, 1), (medium, 1), (medium, 2)):
         def explode(done: int, total: int) -> None:
-            raise RuntimeError("xmss callback boom")
+            raise RuntimeError("callback boom")
 
-        with pytest.raises(RuntimeError, match="xmss callback boom"):
-            exv.XmssSecretKey.from_seed(seed, log_lifetime, threads=threads, on_progress=explode)
+        with pytest.raises(RuntimeError, match="callback boom"):
+            _from_seed(scheme, params, threads=threads, on_progress=explode)
 
-    # Invalid on_progress and cancel argument types.
+    # Invalid on_progress and cancel argument types / failing hooks.
     with pytest.raises(TypeError, match="on_progress must be callable"):
-        exv.XmssSecretKey.from_seed(seed, 4, on_progress=123)  # type: ignore[arg-type]
+        _from_seed(scheme, small, on_progress=123)
+
+    # Async coroutine functions, async callables, partials, async generators, and
+    # awaitable-returning callbacks are rejected with TypeError without leaking RuntimeWarnings.
+    import functools
+
+    async def _async_progress(done: int, total: int) -> None:
+        return None
+
+    async def _async_gen(done: int, total: int):
+        yield done
+
+    class _AsyncCallable:
+        def __init__(self) -> None:
+            self.called = False
+
+        async def __call__(self, done: int, total: int) -> None:
+            self.called = True
+
+    class _CustomAwaitable:
+        def __await__(self):
+            yield
+
+    for bad_async in (_async_progress, _async_gen, functools.partial(_async_progress)):
+        with pytest.raises(TypeError, match="not an async function"):
+            _from_seed(scheme, small, on_progress=bad_async)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for bad_ret in (
+            _AsyncCallable(),
+            lambda done, total: _async_progress(done, total),
+            lambda done, total: _async_gen(done, total),
+        ):
+            with pytest.raises(TypeError, match="must not return an awaitable"):
+                _from_seed(scheme, small, on_progress=bad_ret)
+        gc.collect()
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)], (
+        f"unexpected RuntimeWarning: {[str(w.message) for w in caught]}"
+    )
+
+    with pytest.raises(TypeError, match="must not return an awaitable"):
+        _from_seed(scheme, small, on_progress=lambda done, total: _CustomAwaitable())
+
+    # Ordinary non-None return values (int/bool, e.g. tqdm.update()) remain allowed.
+    _from_seed(scheme, small, on_progress=lambda done, total: True)
+    _from_seed(scheme, small, on_progress=lambda done, total: 1)
     for bad_cancel in (123, object(), _NotCallableIsSet()):
         with pytest.raises(TypeError, match="cancel must expose a callable is_set"):
-            exv.XmssSecretKey.from_seed(seed, 4, cancel=bad_cancel)  # type: ignore[arg-type]
+            _from_seed(scheme, small, cancel=bad_cancel)
     with pytest.raises(RuntimeError, match="is_set boom"):
-        exv.XmssSecretKey.from_seed(seed, 4, cancel=_ExplodingCancel())
+        _from_seed(scheme, small, cancel=_ExplodingCancel())
     with pytest.raises(RuntimeError, match="mid-run is_set boom"):
-        exv.XmssSecretKey.from_seed(seed, 12, threads=2, cancel=_DelayedExplodingCancel())
+        _from_seed(scheme, medium, threads=2, cancel=_DelayedExplodingCancel())
+    with pytest.raises(RuntimeError, match="mid-run is_set boom"):
+        _from_seed(
+            scheme,
+            medium,
+            threads=2,
+            on_progress=lambda done, total: None,
+            cancel=_DelayedExplodingCancel(),
+        )
     with pytest.raises(RuntimeError, match="getattr boom: is_set"):
-        exv.XmssSecretKey.from_seed(seed, 4, cancel=_ExplodingGetAttr())  # type: ignore[arg-type]
-
-
-def test_vrf_from_seed_progress_and_cancel_validation():
-    caller_tid = threading.get_ident()
-
-    for first, last, expected_total in ((100, 199, 7), (0, 524_287, 512)):
-        expected_pk = exv.VrfSecretKey.from_seed(VRF_SEED, first, last).public_key
-        for threads in (1, 2):
-            events: list[tuple[int, int]] = []
-
-            def on_progress(done: int, total: int, _events=events) -> None:
-                assert threading.get_ident() == caller_tid
-                _events.append((done, total))
-
-            key = exv.VrfSecretKey.from_seed(
-                VRF_SEED, first, last, threads=threads, on_progress=on_progress
-            )
-            assert key.public_key == expected_pk
-            _assert_monotonic_progress(events, expected_total)
-
-    # Pre-cancelled event aborts with KeygenCancelledError without calling on_progress.
-    pre_cancel = threading.Event()
-    pre_cancel.set()
-    called = False
-
-    def should_not_run(done: int, total: int) -> None:
-        nonlocal called
-        called = True
-
-    with pytest.raises(exv.KeygenCancelledError):
-        exv.VrfSecretKey.from_seed(
-            VRF_SEED, 0, 524_287, on_progress=should_not_run, cancel=pre_cancel
-        )
-    assert not called
-
-    # Invalid slot range still takes precedence over pre-set cancel.
-    with pytest.raises(ValueError):
-        exv.VrfSecretKey.from_seed(VRF_SEED, 5, 4, cancel=pre_cancel)
-
-    # Duck-typed cancel triggered inside on_progress.
-    duck = _DuckCancel()
-    seen: list[tuple[int, int]] = []
-
-    def cancel_on_first(done: int, total: int) -> None:
-        seen.append((done, total))
-        duck.set()
-
-    with pytest.raises(exv.KeygenCancelledError):
-        exv.VrfSecretKey.from_seed(
-            VRF_SEED, 0, 524_287, threads=1, on_progress=cancel_on_first, cancel=duck
-        )
-    assert seen == [(64, 512)]
-
-    # Callback exception propagates directly (both mid-flight and on final callback).
-    for first, last, threads in ((100, 199, 1), (0, 524_287, 1), (0, 524_287, 2)):
-        def explode(done: int, total: int) -> None:
-            raise RuntimeError("vrf callback boom")
-
-        with pytest.raises(RuntimeError, match="vrf callback boom"):
-            exv.VrfSecretKey.from_seed(
-                VRF_SEED, first, last, threads=threads, on_progress=explode
-            )
-
-    # Invalid on_progress and cancel argument types.
-    with pytest.raises(TypeError, match="on_progress must be callable"):
-        exv.VrfSecretKey.from_seed(VRF_SEED, 100, 199, on_progress="nope")  # type: ignore[arg-type]
-    for bad_cancel in (123, object(), _NotCallableIsSet()):
-        with pytest.raises(TypeError, match="cancel must expose a callable is_set"):
-            exv.VrfSecretKey.from_seed(
-                VRF_SEED, 100, 199, cancel=bad_cancel  # type: ignore[arg-type]
-            )
-    with pytest.raises(RuntimeError, match="is_set boom"):
-        exv.VrfSecretKey.from_seed(VRF_SEED, 100, 199, cancel=_ExplodingCancel())
-    with pytest.raises(RuntimeError, match="mid-run is_set boom"):
-        exv.VrfSecretKey.from_seed(
-            VRF_SEED, 0, 524_287, threads=2, cancel=_DelayedExplodingCancel()
-        )
+        _from_seed(scheme, small, cancel=_ExplodingGetAttr())
 
 
 class _MidRunCancelProxy:
@@ -503,7 +506,10 @@ def test_thread_pool_executor_cancel_via_threading_event(scheme: str, with_progr
 
 @pytest.mark.parametrize("scheme", ["xmss", "vrf"])
 @pytest.mark.parametrize("with_progress", [True, False])
-def test_subprocess_sigint_raises_keyboard_interrupt(scheme: str, with_progress: bool):
+@pytest.mark.parametrize("threads", [1, 4])
+def test_subprocess_sigint_raises_keyboard_interrupt(
+    scheme: str, with_progress: bool, threads: int
+):
     on_windows = sys.platform == "win32"
     script = f"""
 import signal
@@ -520,7 +526,8 @@ def on_progress(done, total):
         signalled = True
         print("READY", flush=True)
         if {on_windows!r}:
-            threading.Timer(0.0, signal.raise_signal, args=(signal.SIGINT,)).start()
+            # Delay >=50ms so Thread.start() returns before SIGINT fires (avoids CPython Condition.wait bug).
+            threading.Timer(0.05, signal.raise_signal, args=(signal.SIGINT,)).start()
 
 cb = on_progress if {with_progress!r} else None
 try:
@@ -530,9 +537,9 @@ try:
             threading.Timer(0.15, signal.raise_signal, args=(signal.SIGINT,)).start()
     # Large trees (~1.3 MB / ~2.6 MB cache) that cannot finish within the 20 s timeout.
     if {scheme!r} == "xmss":
-        exv.XmssSecretKey.from_seed(b"\\x55" * exv.SEED_LEN, 26, threads=1, on_progress=cb)
+        exv.XmssSecretKey.from_seed(b"\\x55" * exv.SEED_LEN, 26, threads={threads}, on_progress=cb)
     else:
-        exv.VrfSecretKey.from_seed(b"\\x09" * exv.SEED_LEN, 0, (1 << 32) - 1, threads=1, on_progress=cb)
+        exv.VrfSecretKey.from_seed(b"\\x09" * exv.SEED_LEN, 0, (1 << 32) - 1, threads={threads}, on_progress=cb)
 except KeyboardInterrupt:
     print("INTERRUPTED", flush=True)
     sys.exit(42)

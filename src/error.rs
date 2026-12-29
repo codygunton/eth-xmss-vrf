@@ -61,7 +61,8 @@ pub enum Error {
         slot: u64,
     },
 
-    /// Key generation was cancelled via [`crate::CancelToken`].
+    /// Key generation was cancelled via [`crate::CancelToken`] or
+    /// [`crate::KeygenOptions::with_cancel_check`].
     #[cfg(feature = "std")]
     Cancelled,
 
@@ -100,7 +101,7 @@ impl fmt::Display for Error {
             #[cfg(feature = "std")]
             Self::Cancelled => f.write_str("key generation was cancelled"),
             #[cfg(feature = "gpu")]
-            Self::Gpu(message) => write!(f, "leanXMSS GPU error: {message}"),
+            Self::Gpu(message) => write!(f, "GPU error: {message}"),
         }
     }
 }

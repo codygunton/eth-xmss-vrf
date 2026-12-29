@@ -1,14 +1,19 @@
 # Java bindings (`org.ethereum.ethxmssvrf`)
 
 Java 25 FFM bindings for Ethereum post-quantum leanXMSS signatures and leanVRF. On Linux (`x86_64`
-and `aarch64`), both leanXMSS and leanVRF verification run the formally verified `xmss_verify` and
-`vrf_verify` assembly.
+and `aarch64`), `xmssVerify` and `vrfVerify` call the bundled `libeth_xmss_vrf_native.so`, which
+embeds the Lean 4–verified `xmss_verify` and `vrf_verify` assembly
+([formal verification scope](https://github.com/ethereum/eth-xmss-vrf/blob/master/formal/README.md)).
+CI verifies the pinned assembly and CI-built Linux shared libraries, while release workflows run
+symbol checks and functional smoke tests; key generation, signing/proving, cache reconstruction,
+and non-Linux verifiers are implemented in Rust and covered by unit, KAT, and differential tests
+rather than Lean 4 proofs.
 
 ## Installation
 
 Requires Java 25. Releases are published to a static Maven repository on GitHub Pages
 (`https://ethereum.github.io/eth-xmss-vrf/maven`) as a single fat JAR bundling native libraries for
-Linux (`x86_64`, `aarch64`, glibc 2.17+), macOS (universal `arm64`/`x86_64`), and Windows
+Linux (`x86_64`, `aarch64`, glibc 2.28+), macOS (universal `arm64`/`x86_64`), and Windows
 (`x86_64`).
 
 ### Gradle (Kotlin DSL)
@@ -20,7 +25,7 @@ repositories {
 }
 
 dependencies {
-    implementation("org.ethereum:eth-xmss-vrf:0.3.0")
+    implementation("org.ethereum:eth-xmss-vrf:0.4.1")
 }
 ```
 <!-- x-release-please-end -->
@@ -40,7 +45,7 @@ dependencies {
   <dependency>
     <groupId>org.ethereum</groupId>
     <artifactId>eth-xmss-vrf</artifactId>
-    <version>0.3.0</version>
+    <version>0.4.1</version>
   </dependency>
 </dependencies>
 ```
@@ -49,8 +54,8 @@ dependencies {
 ### Direct fat JAR download
 
 <!-- x-release-please-start-version -->
-You can also download `eth-xmss-vrf-0.3.0.jar` directly from the
-[GitHub Release](https://github.com/ethereum/eth-xmss-vrf/releases/tag/v0.3.0).
+You can also download `eth-xmss-vrf-0.4.1.jar` directly from the
+[GitHub Release](https://github.com/ethereum/eth-xmss-vrf/releases/tag/v0.4.1).
 <!-- x-release-please-end -->
 
 ### JVM flags
@@ -62,6 +67,13 @@ Java 25 FFM requires granting native access at runtime:
 
 To load a locally built or custom native shared library instead of the bundled one, pass
 `-Deth.xmss.vrf.native.path=/path/to/libeth_xmss_vrf_native.so` (or `.dylib` / `.dll`).
+
+## Stateful XMSS signing
+
+> **Warning:** **leanXMSS is stateful and this library does not persist used leaf indices.**
+> Callers must durably and atomically reserve each `leafIndex` before calling `sign` (including
+> across crashes, restarts, backups, and concurrent signer instances). Signing two different
+> messages with the same `(seed, leafIndex)` breaks security.
 
 ## Example
 
